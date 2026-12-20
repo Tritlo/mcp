@@ -29,7 +29,8 @@ import Network.HTTP.Types qualified as HTTP
 import Network.Wai.Test (SResponse)
 import Servant.Auth.Server qualified as AuthServer
 import Test.Hspec.Wai (
-    ResponseMatcher,
+    MatchBody (..),
+    ResponseMatcher (..),
     WaiExpectation,
     WaiSession,
     getState,
@@ -73,6 +74,17 @@ mcpPostRequestExpects headers request_object expected_response =
 mcpPostRequestOk :: [(HTTP.HeaderName, BS.ByteString)] -> Value -> WaiExpectation st
 mcpPostRequestOk headers request_object =
     mcpPostRequestExpects headers request_object 200
+
+{- | Helper for posting a JSON-RPC notification or response, which the
+Streamable HTTP transport answers with @202 Accepted@ and no body
+-}
+mcpPostAccepted :: [(HTTP.HeaderName, BS.ByteString)] -> Value -> WaiExpectation st
+mcpPostAccepted headers request_object =
+    mcpPostRequestExpects headers request_object (202{matchBody = MatchBody bodyEmpty})
+  where
+    bodyEmpty _ body
+        | BSL.null body = Nothing
+        | otherwise = Just ("expected an empty body, got " <> show body)
 
 -- | Create an authenticated request with JWT token
 withAuthenticatedRequest ::
@@ -118,7 +130,7 @@ withInitializedServer action =
         let init_request = toJSON createInitializeRequest
         mcpPostRequestOk headers init_request
         let notify_request = toJSON createInitializedNotification
-        mcpPostRequestOk headers notify_request
+        mcpPostAccepted headers notify_request
         action headers
 
 -- ** Request builders

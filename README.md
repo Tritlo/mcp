@@ -17,7 +17,9 @@ This repository provides a type-safe implementation of the Model Context Protoco
 - **Latest Protocol Support**: Implements MCP protocol version 2025-06-18
 - **Complete MCP Protocol Implementation**: All MCP message types, requests, responses, and notifications
 - **Type-Safe Design**: Full Haskell type system integration with automatic JSON serialization via Aeson
-- **HTTP Transport**: Servant-based HTTP server with streaming SSE responses
+- **HTTP Transport**: Servant-based Streamable HTTP server (SSE responses, `202` for
+  notifications, `405` for `GET`, optional `Origin` validation); see
+  `mcp-server/README.md`
 - **Pluggable Authentication**: `servant-auth-server` schemes chosen via the `MCPAuth` type family (e.g. JWT)
 - **Extensible Server Interface**: Configurable handler framework for implementing custom MCP servers
 - **Tool Framework**: Helper functions for defining tools with input validation and structured results
@@ -226,7 +228,7 @@ curl -s -X POST http://localhost:8080/mcp \
   -H "Authorization: Bearer $TOKEN" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"1.0"}}}'
 
-# Send initialized notification
+# Send initialized notification (answered with 202 Accepted, no body)
 curl -s -X POST http://localhost:8080/mcp \
   -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" \

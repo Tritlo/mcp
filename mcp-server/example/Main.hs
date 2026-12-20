@@ -436,7 +436,9 @@ exampleCapabilities =
 -- Lifecycle hooks
 -- ---------------------------------------------------------------------------
 
--- | Called once when the client sends @initialize@.
+-- | Called on the first @initialize@ the server process sees (the HTTP
+-- transports have no sessions, so later clients' @initialize@ calls do not
+-- run it again, and requests do not wait for it).
 --
 -- Use this to set up per-session state — open database connections, load
 -- configuration, etc.  The authenticated user is provided so you can
@@ -563,7 +565,9 @@ mainHTTP = do
     let server_instructions = Just "This is an example MCP server. It provides echo, add, and current-time tools, sample resources, a summarize prompt, and completions."
 
     -- Create the initial server state.  initMCPServerState sets sensible
-    -- defaults: not yet initialized, log level Warning, empty pending responses.
+    -- defaults: not yet initialized, log level Warning, empty pending responses,
+    -- no Origin restriction (set mcp_origin_validator for a server a browser
+    -- can reach).
     -- We override the log level to Debug so all requests/responses are logged.
     let initial_state =
             (initMCPServerState

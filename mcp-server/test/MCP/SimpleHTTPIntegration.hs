@@ -84,11 +84,11 @@ createSimpleHTTPTestState = do
             , mcp_client_capabilities = Nothing
             , mcp_log_level = Just Info
             , mcp_pending_responses = IM.empty
-            , mcp_pending_responses_next = 1
             , mcp_server_capabilities = server_caps
             , mcp_implementation = impl
             , mcp_instructions = Nothing
             , mcp_process_handlers = processHandlers
+            , mcp_origin_validator = Nothing
             }
 
 -- ---------------------------------------------------------------------------
@@ -115,7 +115,7 @@ protocolFlowSpec = describe "Protocol Flow" $ do
         withValidSimpleHTTPResponse resp_init 1 validateInitializationResponse
 
         let notify_request = toJSON createInitializedNotification
-        mcpPostRequestOk headers notify_request
+        mcpPostAccepted headers notify_request
 
     it "rejects request with wrong jsonrpc version" $ do
         let invalid_request =
@@ -123,8 +123,8 @@ protocolFlowSpec = describe "Protocol Flow" $ do
                     createJSONRPCRequest (Just "1.0") (1 :: Int) "ping" Aeson.Null
         mcpPostRequestExpects headers invalid_request 400
 
-    it "accepts GET /mcp" $
-        get "/mcp" `shouldRespondWith` 200
+    it "answers GET /mcp with 405" $
+        get "/mcp" `shouldRespondWith` 405
 
 -- ---------------------------------------------------------------------------
 -- Endpoint tests
@@ -176,16 +176,16 @@ endpointsSpec = describe "Endpoints" $ do
             mcpPostRequestOk headers req
 
 -- ---------------------------------------------------------------------------
--- Pre-initialization tests
+-- Lifecycle tests
 -- ---------------------------------------------------------------------------
 
 preInitializationSpec :: SpecWith ((), Application)
-preInitializationSpec = describe "Pre-Initialization Enforcement" $ do
-    it "rejects tools/list before initialization" $ do
+preInitializationSpec = describe "No Initialization Gate on HTTP" $ do
+    it "processes tools/list without initialization" $ do
         let req = toJSON $ createListToolsRequest 1
         resp <- mcpPostRequest headers req
-        withValidSimpleHTTPErrorResponse resp 1 $ \err_info ->
-            code err_info `shouldBe` sERVER_NOT_INITIALIZED
+        withValidSimpleHTTPResponse resp 1 $ \(ListToolsResult{tools = ls_tools}) ->
+            length ls_tools `shouldBe` length availableTools
 
     it "allows ping before initialization" $ do
         let req = toJSON createPingRequest
@@ -205,7 +205,7 @@ withInitializedSimpleHTTP f = do
     let init_request = toJSON createInitializeRequest
     mcpPostRequestOk headers init_request
     let notify_request = toJSON createInitializedNotification
-    mcpPostRequestOk headers notify_request
+    mcpPostAccepted headers notify_request
     f
 
 -- | Parse and validate a SimpleHTTP JSON-RPC response

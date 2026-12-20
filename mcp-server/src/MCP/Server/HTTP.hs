@@ -25,15 +25,20 @@ This module provides two HTTP transports:
   requests reach the application.  Do __not__ expose it directly to the
   public internet.
 
-Both transports accept JSON-RPC requests via POST and return responses as
-SSE streams at the @\/mcp@ endpoint.
+Both transports serve the Streamable HTTP transport of MCP revision
+@2025-06-18@ at the @\/mcp@ endpoint.  The endpoint is a Servant 'Raw'
+route, so the library, not Servant's content negotiation, decides status,
+headers and content type of every response; the behaviour is described in
+"MCP.Server.HTTP.Internal".  In short: a @POST@ed JSON-RPC request is
+answered with an SSE stream (@200@, @text\/event-stream@); a notification or
+response with @202 Accepted@; a malformed body with @400@ and a JSON-RPC
+error; any other method with @405@ and @Allow: POST@.
 -}
 module MCP.Server.HTTP (
     -- * Authenticated API
     MCPAPI,
     mcpAPI,
     handleMCPRequest,
-    handleMCPEvents,
 
     -- * Simple (unauthenticated) API
     SimpleHTTPAPI,
@@ -42,13 +47,16 @@ module MCP.Server.HTTP (
 
 import Control.Concurrent.MVar
 import Data.Aeson (encode, object, (.=))
+import Data.ByteString.Lazy qualified as BSL
 import Data.Text (Text)
+import Data.Text.Encoding (encodeUtf8)
 import MCP.Server.Common
 import MCP.Server.HTTP.Internal
+import Network.HTTP.Types (methodGet, methodHead, status401, status404)
+import Network.Wai qualified as Wai
 import Servant
 import Servant.Auth.Server (Auth, AuthResult (..))
 import Servant.Auth.Server qualified as AuthServer
-import Servant.Types.SourceT
 
 -- ---------------------------------------------------------------------------
 -- Authenticated API
@@ -56,64 +64,62 @@ import Servant.Types.SourceT
 
 {- | Servant API type for the authenticated MCP endpoint.
 
-Accepts JSON-RPC requests with authentication via servant-auth.
-The auth scheme is determined by the 'MCPAuth' type family, which the
-application must instantiate (e.g. @type instance MCPAuth = '[JWT]@).
-Serve it with @serveWithContext@ and a context that always holds
-@CookieSettings@ and @JWTSettings@ (servant-auth-server's @Auth@ combinator
-requires both, and a @ToJWT@ instance for the user type, whatever the
-scheme), plus whatever else the chosen schemes' @AuthArgs@ name.
-All MCP methods are multiplexed through this single endpoint.
+Authentication via servant-auth, with the scheme determined by the 'MCPAuth'
+type family, which the application must instantiate (e.g.
+@type instance MCPAuth = '[JWT]@).  Serve it with @serveWithContext@ and a
+context that always holds @CookieSettings@ and @JWTSettings@
+(servant-auth-server's @Auth@ combinator requires both, and a @ToJWT@
+instance for the user type, whatever the scheme), plus whatever else the
+chosen schemes' @AuthArgs@ name.
+
+The endpoint is 'Raw': every request to @\/mcp@, whatever its method, is
+handled by 'mcpAPI'.  A path below @\/mcp@ is answered with @404@ first;
+then a request that fails authentication is answered with @401@ before
+anything else is looked at (Origin, method, content type, body).
 -}
 type MCPAPI =
     "mcp"
         :> Auth MCPAuth MCPHandlerUser
         -- \^ Authentication via servant-auth, scheme chosen by 'MCPAuth'
-        :> ReqBody '[JSON] JSONRPCMessage
-        -- \^ JSON-RPC request
-        :> StreamPost JSONRPCFrame JSONRPCEvent (SourceIO JSONRPCMessage)
-        -- \^ Stream of JSON-RPC responses
-        :<|> "mcp"
-            :> Auth MCPAuth MCPHandlerUser
-            :> StreamGet JSONRPCFrame JSONRPCEvent (SourceIO JSONRPCMessage)
+        :> Raw
 
--- | Type of the MCP API
+-- | Server for 'MCPAPI'.  Same as 'handleMCPRequest'.
 mcpAPI :: MVar MCPServerState -> Server MCPAPI
-mcpAPI state_var =
-    handleMCPRequest state_var
-        :<|> handleMCPEvents
+mcpAPI = handleMCPRequest
 
--- | This handles the Get /mcp requests. Does nothing for now except authenticate.
-handleMCPEvents ::
-    AuthResult MCPHandlerUser ->
-    Handler (SourceIO JSONRPCMessage)
-handleMCPEvents auth_result = do
-    case auth_result of
-        AuthServer.NoSuchUser -> throwError err401{errBody = "Invalid authentication credentials"}
-        AuthServer.BadPassword -> throwError err401{errBody = "Authentication failed"}
-        AuthServer.Indefinite -> throwError err401{errBody = "Authentication error"}
-        AuthServer.Authenticated _ -> return $ fromStepT $ Stop
+{- | Handle a request to the authenticated MCP endpoint.
 
-{- | Handle incoming MCP JSON-RPC requests.
-
-Checks the @servant-auth@ result, then delegates to the shared
-'handleMCPRequestCore' from "MCP.Server.HTTP.Internal".
+Checks the @servant-auth@ result and answers @401@ when it is not
+'AuthServer.Authenticated'; otherwise hands the request to
+'mcpHTTPApplication' with the authenticated user.  The @401@ bodies are the
+ones earlier versions produced: @{\"error\": \"...\"}@ for @POST@ and other
+methods, the plain message for @GET@ and @HEAD@.  The responses are
+ordinary WAI responses, so a middleware can add headers such as
+@WWW-Authenticate@ to them.
 -}
 handleMCPRequest ::
     MVar MCPServerState ->
     AuthResult MCPHandlerUser ->
-    JSONRPCMessage ->
-    Handler (SourceIO JSONRPCMessage)
-handleMCPRequest state_var auth_result request_value =
-    case auth_result of
-        AuthServer.NoSuchUser -> mcpAuthError "Invalid authentication credentials"
-        AuthServer.BadPassword -> mcpAuthError "Authentication failed"
-        AuthServer.Indefinite -> mcpAuthError "Authentication error"
-        AuthServer.Authenticated auth_user ->
-            handleMCPRequestCore state_var (Just auth_user) request_value
+    Tagged Handler Application
+handleMCPRequest state_var auth_result = Tagged $ \req send_response ->
+    case Wai.pathInfo req of
+        -- Paths below /mcp do not exist; answer as Servant did, before auth.
+        p | p /= [] && p /= [""] -> send_response $ Wai.responseLBS status404 [] ""
+        _ -> case auth_result of
+            AuthServer.Authenticated auth_user ->
+                mcpHTTPApplication state_var (Just auth_user) req send_response
+            AuthServer.NoSuchUser ->
+                send_response $ unauthorized req "Invalid authentication credentials"
+            AuthServer.BadPassword -> send_response $ unauthorized req "Authentication failed"
+            AuthServer.Indefinite -> send_response $ unauthorized req "Authentication error"
   where
-    mcpAuthError :: Text -> Handler (SourceIO JSONRPCMessage)
-    mcpAuthError err = throwError err401{errBody = encode $ object ["error" .= err]}
+    unauthorized :: Wai.Request -> Text -> Wai.Response
+    unauthorized req msg = Wai.responseLBS status401 [] (unauthorizedBody req msg)
+
+    unauthorizedBody :: Wai.Request -> Text -> BSL.ByteString
+    unauthorizedBody req msg
+        | Wai.requestMethod req `elem` [methodGet, methodHead] = BSL.fromStrict (encodeUtf8 msg)
+        | otherwise = encode $ object ["error" .= msg]
 
 -- ---------------------------------------------------------------------------
 -- Simple (unauthenticated) API
@@ -125,35 +131,14 @@ Unlike 'MCPAPI', this does not use @servant-auth@ and performs no
 authentication.  See the module documentation for guidance on when it is
 safe to use this transport.
 -}
-type SimpleHTTPAPI =
-    "mcp"
-        :> ReqBody '[JSON] JSONRPCMessage
-        :> StreamPost JSONRPCFrame JSONRPCEvent (SourceIO JSONRPCMessage)
-        :<|> "mcp"
-            :> StreamGet JSONRPCFrame JSONRPCEvent (SourceIO JSONRPCMessage)
+type SimpleHTTPAPI = "mcp" :> Raw
 
 {- | Build a WAI 'Application' for the unauthenticated HTTP transport.
 
 Every request is accepted without authentication.  This should only be
-used on @localhost@ or behind an authenticating reverse proxy.
+used on @localhost@ or behind an authenticating reverse proxy.  No user is
+available, so @mcp_handler_init@ is not called.
 -}
 simpleHttpApp :: MVar MCPServerState -> Application
 simpleHttpApp state_var =
-    serve (Proxy @SimpleHTTPAPI) $
-        handleSimpleHTTPRequest state_var
-            :<|> handleSimpleHTTPEvents
-
--- | Handle GET \/mcp requests (unauthenticated).
-handleSimpleHTTPEvents :: Handler (SourceIO JSONRPCMessage)
-handleSimpleHTTPEvents = return $ fromStepT Stop
-
-{- | Handle incoming MCP JSON-RPC requests (unauthenticated).
-
-Delegates directly to 'handleMCPRequestCore'.  No user type is available,
-so @mcp_handler_init@ is not called.
--}
-handleSimpleHTTPRequest ::
-    MVar MCPServerState ->
-    JSONRPCMessage ->
-    Handler (SourceIO JSONRPCMessage)
-handleSimpleHTTPRequest state_var = handleMCPRequestCore state_var Nothing
+    serve (Proxy @SimpleHTTPAPI) $ Tagged $ mcpHTTPApplication state_var Nothing

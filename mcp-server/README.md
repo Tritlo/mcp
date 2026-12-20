@@ -14,11 +14,13 @@ Implements MCP protocol version **2025-06-18**. Re-exports the core protocol typ
 - **`MCP.Server`** — Re-exports everything below for convenience.
 - **`MCP.Server.Common`** — Transport-agnostic core: types, state management,
   request routing, `ProcessHandlers`, `ToolHandler` framework.
-- **`MCP.Server.HTTP`** — Servant-based HTTP transports with streaming SSE
-  responses at the `/mcp` endpoint.  Provides both an authenticated API
+- **`MCP.Server.HTTP`** — Servant-based Streamable HTTP transports at the
+  `/mcp` endpoint.  Provides both an authenticated API
   (`MCPAPI` / `mcpAPI`, scheme chosen via the `MCPAuth` type family, e.g.
   JWT) and a simple unauthenticated API (`SimpleHTTPAPI` / `simpleHttpApp`)
-  for local development or use behind a reverse proxy.
+  for local development or use behind a reverse proxy.  Both are a Servant
+  `Raw` endpoint over one request core (`MCP.Server.HTTP.Internal`) that
+  decides status, headers and content type of every response.
 - **`MCP.Server.Stdio`** — Stdio transport reading/writing JSON-RPC messages
   line-by-line, suitable for subprocess-based integrations.
 
@@ -152,6 +154,79 @@ main = do
 
 The stdio transport and `simpleHttpApp` do not use `MCPAuth` and need no
 instance.
+
+## HTTP behaviour
+
+Both HTTP transports implement the Streamable HTTP transport of MCP
+`2025-06-18` at `/mcp`:
+
+| Request                                                    | Response                                                 |
+|------------------------------------------------------------|----------------------------------------------------------|
+| `POST` with a JSON-RPC request                             | `200`, `text/event-stream`, the answer as an SSE event   |
+| `POST` with a notification                                 | `202 Accepted`, no body                                  |
+| `POST` with a response or error to a pending server request | `202 Accepted`, no body; wakes the waiting request       |
+| `POST` with a response or error nobody waits for           | `400`, JSON-RPC error `-32600` without id                |
+| `POST` with a body that is not JSON                        | `400`, JSON-RPC error `-32700`                           |
+| `POST` with JSON that is not one JSON-RPC message, or with a `jsonrpc` other than `"2.0"` | `400`, JSON-RPC error `-32600` |
+| `POST` with a `Content-Type` other than `application/json` | `415`                                                    |
+| `POST` with an `Accept` that excludes `text/event-stream`  | `406`                                                    |
+| `GET`, `DELETE`, any other method                          | `405`, `Allow: POST` (no standalone SSE stream)          |
+| an `Origin` that `mcp_origin_validator` rejects            | `403`                                                    |
+| a path below `/mcp`                                        | `404`, checked first                                     |
+| (authenticated transport) failed authentication            | `401`, checked right after the path, before all other rows |
+
+A handler error (`ProcessServerError`, or `throwError` in `MCPServerT`) is
+sent as JSON-RPC error `-32603` on the response stream. So is a client's
+JSON-RPC error in answer to a server-to-client request (`ProcessClientInput`,
+e.g. a declined sampling request): the original request ends with `-32603`,
+the client's message, and the client's error object as `data`. The `403`,
+`405` and `415` outcomes are decided before the request body is read.
+
+A server-to-client request (`ProcessClientInput`) is sent on the response
+stream with an id drawn at random from the operating system's
+cryptographically secure source, uniform over the non-negative integers below
+`2^53`, and the client answers it by `POST`ing a response or error with that
+id (`202`). The id is the only thing that binds the answer to the waiting
+request: the server does not check which user or connection answers, so on
+the authenticated transport one user cannot guess another's pending id, but
+anyone who learns it (from the stream itself, or a proxy or log that records
+it) can answer or cancel that request while it waits. An answer whose id
+matches no waiting request gets `400` and disturbs nothing.
+
+The HTTP transports have no sessions, so they do not gate requests on
+`initialize`: every request is processed whether or not a client has sent
+`initialize`, and a server restart does not turn clients away. The stdio
+transport, where one process serves one client, answers requests before
+`initialize` with `-32002`.
+
+### Origin validation
+
+The MCP specification requires servers to validate the `Origin` header
+against DNS rebinding attacks. Validation is off by default; turn it on for
+any server a browser can reach (including one on `localhost`):
+
+```haskell
+state = (initMCPServerState ...)
+  { mcp_origin_validator = Just (`elem` ["https://app.example.com"]) }
+```
+
+A request whose `Origin` is present and not accepted is answered with `403`;
+requests without `Origin` (non-browser clients) pass.
+
+An unauthenticated local server is exactly the DNS-rebinding case this
+requirement is about, so a `simpleHttpApp` deployment on `localhost` should
+set a validator restricted to localhost origins, for example:
+
+```haskell
+-- http or https, localhost / 127.0.0.1 / [::1], any port or none
+localOnly :: Text -> Bool
+localOnly o = or
+  [ o == base || (base <> ":") `T.isPrefixOf` o
+  | scheme <- ["http://", "https://"]
+  , host <- ["localhost", "127.0.0.1", "[::1]"]
+  , let base = scheme <> host
+  ]
+```
 
 A fully documented example server lives in
 [`mcp-server/example/`](https://github.com/DPella/mcp/tree/main/mcp-server/example).

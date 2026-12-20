@@ -48,6 +48,10 @@ curl -s -X POST http://localhost:8080/mcp \
   -d '{"jsonrpc":"2.0","method":"notifications/initialized","params":null}'
 ```
 
+The server answers notifications with `202 Accepted` and an empty body
+(`curl -i` shows the status). Requests are answered with an SSE event
+(`event: message` / `data: {...}`).
+
 ### 3. List tools
 
 ```bash

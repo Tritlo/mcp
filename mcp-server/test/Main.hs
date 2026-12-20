@@ -10,6 +10,8 @@ Main test suite for the MCP library
 -}
 module Main where
 
+import MCP.CommonSpec qualified as CommonSpec
+import MCP.HTTPConformance qualified as HTTPConformance
 import MCP.Integration qualified as Integration
 import MCP.SimpleHTTPIntegration qualified as SimpleHTTPIntegration
 import MCP.StdioIntegration qualified as StdioIntegration
@@ -19,6 +21,8 @@ import Test.Hspec (describe, hspec)
 main :: IO ()
 main = hspec $ do
     describe "MCP Library" $ do
+        CommonSpec.commonSpec
+        HTTPConformance.httpConformanceSpec
         Integration.integrationSpec
         SimpleHTTPIntegration.simpleHTTPIntegrationSpec
         StdioIntegration.stdioIntegrationSpec
