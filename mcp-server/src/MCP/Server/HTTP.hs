@@ -25,14 +25,20 @@ This module provides two HTTP transports:
   requests reach the application.  Do __not__ expose it directly to the
   public internet.
 
-Both transports serve the Streamable HTTP transport of MCP revision
-@2025-06-18@ at the @\/mcp@ endpoint.  The endpoint is a Servant 'Raw'
-route, so the library, not Servant's content negotiation, decides status,
-headers and content type of every response; the behaviour is described in
-"MCP.Server.HTTP.Internal".  In short: a @POST@ed JSON-RPC request is
-answered with an SSE stream (@200@, @text\/event-stream@); a notification or
-response with @202 Accepted@; a malformed body with @400@ and a JSON-RPC
-error; any other method with @405@ and @Allow: POST@.
+Both transports serve the Streamable HTTP transport of two MCP revisions at
+the @\/mcp@ endpoint, telling them apart per request: the session-based
+@2025-06-18@ (clients start with @initialize@) and the stateless
+@2026-07-28@ (every request carries its protocol version and client
+capabilities in @_meta@, see "MCP.Server.Modern").  The endpoint is a
+Servant 'Raw' route, so the library, not Servant's content negotiation,
+decides status, headers and content type of every response; the behaviour
+is described in "MCP.Server.HTTP.Internal".  In short: a @POST@ed
+@2025-06-18@ request is answered with an SSE stream (@200@,
+@text\/event-stream@), a @2026-07-28@ request with a single JSON response
+(@application\/json@; @404@ for an unknown method, @400@ for the
+revision's validation errors); a notification or response with
+@202 Accepted@; a malformed body with @400@ and a JSON-RPC error; any other
+method with @405@ and @Allow: POST@.
 -}
 module MCP.Server.HTTP (
     -- * Authenticated API

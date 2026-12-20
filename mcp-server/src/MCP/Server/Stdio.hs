@@ -27,8 +27,10 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Char8 qualified as BS
 import Data.ByteString.Lazy.Char8 qualified as BSL
 import Data.IORef
+import Data.Text (Text)
 import Data.Text qualified as T
 import MCP.Server.Common
+import MCP.Server.Modern
 import System.IO (BufferMode (..), Handle, hFlush, hIsEOF, hSetBuffering)
 
 {- | Run the MCP server over stdio transport.
@@ -43,16 +45,29 @@ authentication.
 
 The server runs until EOF is reached on the input handle.
 
-One process serves one client, so the lifecycle is enforced: until the
-client has sent @initialize@, every request but @ping@ and @initialize@ is
-answered with @-32002@ (see 'processMethod').
+Both protocol eras are served on the same stream, told apart per request
+('MCP.Server.Modern.requestEra'):
 
-Handlers can read the request context with 'getRequestContext': after
-@initialize@ it holds the protocol version the server answered with and the
-client capabilities the client sent (typed and raw); it has no HTTP headers.
-'getCurrentUser' is not touched by this transport.
+* __Legacy__ (@2025-06-18@): one process serves one client, so the
+  lifecycle is enforced: until the client has sent @initialize@, every
+  legacy request but @ping@ and @initialize@ is answered with @-32002@
+  (see 'processMethod').  The request context holds, after @initialize@,
+  the protocol version the server answered with and the client
+  capabilities the client sent (typed and raw).
+* __Modern__ (@2026-07-28@: the request's @_meta@ names a protocol version,
+  or the method is @server\/discover@): served statelessly, as on HTTP
+  (see "MCP.Server.Modern"), without the initialization gate and without
+  reading or changing what @initialize@ stored.  A missing or malformed
+  @_meta@ is answered with @-32602@, an unsupported version with @-32022@.
+  The request context comes from the request's @_meta@.  An accepted
+  @subscriptions\/listen@ is answered with its acknowledgement only; no
+  notifications follow.  A 'ProcessClientInput' ends the request with an
+  error instead of a server-to-client request.
 
-__Note:__ When a handler returns 'ProcessClientInput', the server writes a
+The request context has no HTTP headers.  'getCurrentUser' is not touched
+by this transport.
+
+__Note:__ When a handler of a legacy request returns 'ProcessClientInput', the server writes a
 request to the client and blocks on the input handle until a response
 arrives.  There is no timeout — if the client never responds, the server
 will block indefinitely.
@@ -121,46 +136,105 @@ serveStdio h_in h_out initial_state = do
                                 ErrorMessage $
                                     JSONRPCError rPC_VERSION req_id $
                                         JSONRPCErrorInfo iNVALID_REQUEST "Invalid request ID" Nothing
-                        else do
-                            cur_st <- readIORef state_ref
-                            let initialized = mcp_server_initialized cur_st
-                            ctx <- readIORef session_ref
+                        else case requestEra method params of
+                            -- A modern request never reads or writes the
+                            -- session context: its context is its _meta.
+                            ModernEra -> processModern state_ref req_id method params
+                            LegacyEra -> do
+                                processLegacy session_ref state_ref req_id method params
+                                finalize state_ref
 
-                            -- Process the request with its context set
-                            -- (cleared again by withRequestContext)
-                            (res, new_st) <-
-                                flip runStateT cur_st $
-                                    withRequestContext ctx $
-                                        processMethod initialized method params
-                            writeIORef state_ref new_st
+    -- | A legacy (session-based) request.
+    processLegacy ::
+        IORef RequestContext -> IORef MCPServerState -> RequestId -> Text -> Aeson.Value -> IO ()
+    processLegacy session_ref state_ref req_id method params = do
+        cur_st <- readIORef state_ref
+        let initialized = mcp_server_initialized cur_st
+        ctx <- readIORef session_ref
 
-                            -- A successful initialize sets the context of
-                            -- every later request.
-                            case (method, res) of
-                                ("initialize", ProcessSuccess init_result) ->
-                                    writeIORef session_ref (initializedContext params init_result)
-                                _ -> return ()
+        -- Process the request with its context set
+        -- (restored again by withRequestContext)
+        ((res, err_data), new_st) <-
+            flip runStateT cur_st $
+                withClearedErrorData $
+                    withRequestContext ctx $
+                        processMethod initialized method params >>= \r -> (,) r <$> takeErrorData r
+        writeIORef state_ref new_st
 
-                            -- Handle ProcessClientInput by synchronous read/write
-                            resolved <- resolveClientInput ctx state_ref res
+        -- A successful initialize sets the context of every later legacy
+        -- request.
+        case (method, res) of
+            ("initialize", ProcessSuccess init_result) ->
+                writeIORef session_ref (initializedContext params init_result)
+            _ -> return ()
 
-                            -- Convert result to response message
-                            case resolved of
-                                Left err_info ->
-                                    writeMsg $ ErrorMessage $ JSONRPCError rPC_VERSION req_id err_info
-                                Right final_res -> writeResult req_id final_res
+        -- Handle ProcessClientInput by synchronous read/write
+        resolved <- resolveClientInput ctx state_ref (res, err_data)
 
-                            -- Finalize handler state
-                            st <- readIORef state_ref
-                            case mcp_handler_finalize st of
-                                Nothing -> return ()
-                                Just finalizer -> do
-                                    h_st' <- finalizer (mcp_handler_state st)
-                                    writeIORef state_ref st{mcp_handler_state = h_st'}
+        -- Convert result to response message
+        case resolved of
+            Left err_info ->
+                writeMsg $ ErrorMessage $ JSONRPCError rPC_VERSION req_id err_info
+            Right (final_res, final_data) -> writeResult req_id final_res final_data
 
-    -- | Write the final result of a request.
-    writeResult :: RequestId -> ProcessResult Aeson.Value -> IO ()
-    writeResult req_id = \case
+    -- | A modern (stateless, 2026-07-28) request.  Checked in the order of
+    -- the HTTP transport (without the headers): the protocol version member,
+    -- whether the version is supported, the rest of _meta.  Only a request
+    -- that passes reaches the handlers, and only then does the finalize hook
+    -- run (as on HTTP).
+    processModern :: IORef MCPServerState -> RequestId -> Text -> Aeson.Value -> IO ()
+    processModern state_ref req_id@(RequestId raw_id) method params
+        | raw_id == Aeson.Null =
+            -- The id could not be used: a modern error then has no id.
+            writeJSON $
+                Aeson.object
+                    [ "jsonrpc" Aeson..= rPC_VERSION
+                    , "error"
+                        Aeson..= JSONRPCErrorInfo
+                            iNVALID_REQUEST
+                            "Invalid request ID, must be a string or a number"
+                            Nothing
+                    ]
+        | otherwise = case requestMetaVersion params of
+            Left err -> invalidMeta err
+            Right version
+                | Just err <- unsupportedVersionError version -> writeError req_id err
+                | otherwise -> case parseRequestMeta params of
+                    Left err -> invalidMeta err
+                    Right meta -> do
+                        cur_st <- readIORef state_ref
+                        (outcome, new_st) <-
+                            flip runStateT cur_st $
+                                withClearedErrorData $
+                                    withRequestContext (modernRequestContext meta Nothing) $
+                                        runModernRequest method params
+                        writeIORef state_ref new_st
+                        case outcome of
+                            ModernReply (Right v) ->
+                                writeMsg $ ResponseMessage $ JSONRPCResponse rPC_VERSION req_id v
+                            ModernReply (Left err) -> writeError req_id err
+                            ModernListen _ -> writeMsg (subscriptionAcknowledgement req_id)
+                        finalize state_ref
+      where
+        invalidMeta err =
+            writeError req_id $ JSONRPCErrorInfo iNVALID_PARAMS ("Invalid params: " <> err) Nothing
+
+    writeError :: RequestId -> JSONRPCErrorInfo -> IO ()
+    writeError req_id = writeMsg . ErrorMessage . JSONRPCError rPC_VERSION req_id
+
+    -- | Finalize handler state after a request.
+    finalize :: IORef MCPServerState -> IO ()
+    finalize state_ref = do
+        st <- readIORef state_ref
+        case mcp_handler_finalize st of
+            Nothing -> return ()
+            Just finalizer -> do
+                h_st' <- finalizer (mcp_handler_state st)
+                writeIORef state_ref st{mcp_handler_state = h_st'}
+
+    -- | Write the final result of a legacy request.
+    writeResult :: RequestId -> ProcessResult Aeson.Value -> Maybe Aeson.Value -> IO ()
+    writeResult req_id res err_data = case res of
         ProcessServerError err ->
             writeMsg $
                 ErrorMessage $
@@ -170,11 +244,11 @@ serveStdio h_in h_out initial_state = do
             writeMsg $
                 ErrorMessage $
                     JSONRPCError rPC_VERSION req_id $
-                        JSONRPCErrorInfo rpc_code rpc_msg Nothing
+                        JSONRPCErrorInfo rpc_code rpc_msg err_data
         ProcessSuccess response ->
             writeMsg $
                 ResponseMessage $
-                    JSONRPCResponse rPC_VERSION req_id (recurReplaceMeta response)
+                    JSONRPCResponse rPC_VERSION req_id (legacyResultValue response)
         ProcessClientInput{} ->
             -- Should not happen after resolveClientInput
             writeMsg $
@@ -191,10 +265,10 @@ serveStdio h_in h_out initial_state = do
     resolveClientInput ::
         RequestContext ->
         IORef MCPServerState ->
-        ProcessResult Aeson.Value ->
-        IO (Either JSONRPCErrorInfo (ProcessResult Aeson.Value))
+        (ProcessResult Aeson.Value, Maybe Aeson.Value) ->
+        IO (Either JSONRPCErrorInfo (ProcessResult Aeson.Value, Maybe Aeson.Value))
     resolveClientInput ctx state_ref = \case
-        ProcessClientInput ci_mthd ci_params ci_cont -> do
+        (ProcessClientInput ci_mthd ci_params ci_cont, _) -> do
             -- Draw a request ID (see 'newServerRequestId')
             r_id <- newServerRequestId . mcp_pending_responses =<< readIORef state_ref
 
@@ -209,20 +283,37 @@ serveStdio h_in h_out initial_state = do
                 Right (ResponseMessage (JSONRPCResponse _ _ result)) -> do
                     -- Run the continuation with the client's response
                     cur_st <- readIORef state_ref
-                    (cont_result, new_st) <-
-                        runStateT (withRequestContext ctx (runExceptT $ ci_cont result)) cur_st
+                    ((cont_result, cont_data), new_st) <-
+                        runStateT
+                            ( withClearedErrorData $
+                                withRequestContext ctx $
+                                    runExceptT (ci_cont result) >>= \r ->
+                                        (,) r <$> takeErrorData (continuationResult r)
+                            )
+                            cur_st
                     writeIORef state_ref new_st
                     case cont_result of
-                        Left err -> return $ Right $ ProcessServerError err
-                        Right next_res -> resolveClientInput ctx state_ref next_res
+                        Left err -> return $ Right (ProcessServerError err, Nothing)
+                        Right next_res -> resolveClientInput ctx state_ref (next_res, cont_data)
                 Right (ErrorMessage (JSONRPCError _ _ err_info)) ->
                     return $ Left $ clientInputErrorInfo ci_mthd err_info
                 _ ->
-                    return $ Right $ ProcessServerError "Expected response to client input request"
+                    return $
+                        Right
+                            ( ProcessServerError "Expected response to client input request"
+                            , Nothing
+                            )
         other -> return (Right other)
 
+    -- The result of a ProcessClientInput continuation, a 'Left' from it
+    -- taken as a server error.
+    continuationResult = either ProcessServerError (\cont_res -> cont_res)
+
     writeMsg :: JSONRPCMessage -> IO ()
-    writeMsg msg = do
+    writeMsg = writeJSON . Aeson.toJSON
+
+    writeJSON :: Aeson.Value -> IO ()
+    writeJSON msg = do
         BSL.hPut h_out (encode msg)
         BSL.hPut h_out "\n"
         hFlush h_out

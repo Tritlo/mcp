@@ -14,6 +14,7 @@ import MCP.CommonSpec qualified as CommonSpec
 import MCP.FallbackHandlerSpec qualified as FallbackHandlerSpec
 import MCP.HTTPConformance qualified as HTTPConformance
 import MCP.Integration qualified as Integration
+import MCP.ModernEraSpec qualified as ModernEraSpec
 import MCP.RequestContextSpec qualified as RequestContextSpec
 import MCP.SimpleHTTPIntegration qualified as SimpleHTTPIntegration
 import MCP.StdioIntegration qualified as StdioIntegration
@@ -32,3 +33,4 @@ main = hspec $ do
         RequestContextSpec.requestContextSpec
         FallbackHandlerSpec.fallbackHandlerSpec
         WireCompatSpec.wireCompatSpec
+        ModernEraSpec.modernEraSpec

@@ -248,6 +248,15 @@ main = hspec $ do
                     r = Result (Just m)
                 decode (encode r) `shouldBe` Just r
 
+        describe "CacheScope" $ do
+            it "encodes as \"public\" and \"private\"" $ do
+                toJSON CachePublic `shouldBe` String "public"
+                toJSON CachePrivate `shouldBe` String "private"
+            it "round-trips" $
+                mapM_ (\c -> decode (encode c) `shouldBe` Just c) [CachePublic, CachePrivate]
+            it "rejects other values" $
+                (decode "\"shared\"" :: Maybe CacheScope) `shouldBe` Nothing
+
     -- -----------------------------------------------------------------
     -- MCP.Protocol
     -- -----------------------------------------------------------------
@@ -255,6 +264,46 @@ main = hspec $ do
         describe "pROTOCOL_VERSION" $ do
             it "is \"2025-06-18\"" $
                 pROTOCOL_VERSION `shouldBe` "2025-06-18"
+
+        describe "protocol revisions and error codes" $ do
+            it "names 2026-07-28 as the modern revision" $ do
+                mODERN_PROTOCOL_VERSION `shouldBe` "2026-07-28"
+                sUPPORTED_MODERN_PROTOCOL_VERSIONS `shouldBe` ["2026-07-28"]
+            it "negotiates 2025-06-18 with initialize" $
+                sUPPORTED_LEGACY_PROTOCOL_VERSIONS `shouldBe` ["2025-06-18"]
+            it "lists the modern revision first" $
+                sUPPORTED_PROTOCOL_VERSIONS `shouldBe` ["2026-07-28", "2025-06-18"]
+            it "has the 2026-07-28 error codes" $
+                (hEADER_MISMATCH, mISSING_REQUIRED_CLIENT_CAPABILITY, uNSUPPORTED_PROTOCOL_VERSION)
+                    `shouldBe` (-32020, -32021, -32022)
+            it "has the reserved _meta keys" $
+                [mETA_PROTOCOL_VERSION, mETA_CLIENT_CAPABILITIES, mETA_SERVER_INFO]
+                    `shouldBe` [ "io.modelcontextprotocol/protocolVersion"
+                               , "io.modelcontextprotocol/clientCapabilities"
+                               , "io.modelcontextprotocol/serverInfo"
+                               ]
+
+        describe "DiscoverResult" $ do
+            let sc = ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing Nothing
+                meta = Metadata (Map.singleton "io.modelcontextprotocol/serverInfo" (object ["name" .= ("srv" :: String), "version" .= ("1.0" :: String)]))
+                res = DiscoverResult ["2026-07-28"] sc (Just "Use tools") "complete" 0 CachePrivate (Just meta)
+            it "encodes per the 2026-07-28 schema" $
+                toJSON res
+                    `shouldBe` object
+                        [ "supportedVersions" .= ["2026-07-28" :: String]
+                        , "capabilities" .= object ["tools" .= object []]
+                        , "instructions" .= ("Use tools" :: String)
+                        , "resultType" .= ("complete" :: String)
+                        , "ttlMs" .= (0 :: Int)
+                        , "cacheScope" .= ("private" :: String)
+                        , "_meta" .= object ["io.modelcontextprotocol/serverInfo" .= object ["name" .= ("srv" :: String), "version" .= ("1.0" :: String)]]
+                        ]
+            it "omits instructions and _meta when Nothing" $ do
+                let obj = asObject (toJSON (DiscoverResult ["2026-07-28"] sc Nothing "complete" 0 CachePrivate Nothing))
+                KM.member "instructions" obj `shouldBe` False
+                KM.member "_meta" obj `shouldBe` False
+            it "round-trips" $
+                decode (encode res) `shouldBe` Just res
 
         describe "InitializeRequest" $ do
             it "round-trips" $ do

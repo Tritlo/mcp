@@ -87,6 +87,7 @@ module MCP.Types (
     -- * Result Types
     Result (..),
     Metadata (..),
+    CacheScope (..),
 ) where
 
 import Control.Applicative (Alternative ((<|>)))
@@ -1191,3 +1192,31 @@ data Result where
     deriving stock (Show, Eq, Generic)
 
 $(deriveJSON mcpParseOpts ''Result)
+
+{- | Who may cache a result that carries caching hints (revision
+@2026-07-28@, the @cacheScope@ member of a cacheable result), analogous to
+HTTP @Cache-Control: public@ and @private@.
+
+Encoded as @\"public\"@ and @\"private\"@.
+-}
+data CacheScope
+    = {- | The result holds no user-specific data: any client, shared gateway
+      or caching proxy may store it and serve it to any user.
+      -}
+      CachePublic
+    | {- | The result may be reused only within the same authorization context
+      (e.g. the same access token); caches must not be shared across
+      authorization contexts.
+      -}
+      CachePrivate
+    deriving stock (Show, Eq, Ord, Enum, Bounded, Generic)
+
+instance ToJSON CacheScope where
+    toJSON CachePublic = "public"
+    toJSON CachePrivate = "private"
+
+instance FromJSON CacheScope where
+    parseJSON = withText "CacheScope" $ \case
+        "public" -> pure CachePublic
+        "private" -> pure CachePrivate
+        other -> fail $ "Unknown cache scope: " <> show other

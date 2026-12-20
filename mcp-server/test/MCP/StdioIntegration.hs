@@ -29,6 +29,8 @@ import Data.Text (Text)
 import MCP.Protocol
 import MCP.Server (
     MCPServerState (..),
+    OriginPolicy (..),
+    defaultCachePolicy,
     ProcessHandlers (..),
     ProcessResult (..),
     clientInputErrorInfo,
@@ -93,7 +95,10 @@ createStdioServerState =
         , mcp_implementation = Implementation "test-server-stdio" "1.0.0" Nothing
         , mcp_instructions = Nothing
         , mcp_process_handlers = processHandlers
-        , mcp_origin_validator = Nothing
+        , mcp_origin_policy = OriginRejectAll
+        , mcp_cache_policy = const defaultCachePolicy
+        , mcp_error_data = Nothing
+        , mcp_listen_max_lifetime_ms = Just 1800000
         }
 
 {- | Bracket that creates pipes, starts the stdio server in a background
@@ -353,7 +358,7 @@ loggingSpec = describe "Logging" $ do
             sendMsg h_write (toJSON $ createSetLevelRequest 2 Debug)
             resp <- recvResponse h_read
             let JSONRPCResponse _ _ res_val = resp
-            res_val `shouldBe` Aeson.Null
+            res_val `shouldBe` Aeson.object []
 
 errorSpec :: Spec
 errorSpec = describe "Error Handling" $ do

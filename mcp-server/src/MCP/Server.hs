@@ -11,6 +11,11 @@ for backwards compatibility.  For finer-grained imports use:
 * "MCP.Server.Common"     — types, state, request routing, tool helpers
 * "MCP.Server.HTTP"       — HTTP transports (authenticated via 'MCPAuth', and unauthenticated)
 * "MCP.Server.Stdio"      — stdio transport
+
+Both transports serve the session-based revision @2025-06-18@ and the
+stateless @2026-07-28@ side by side.  The machinery of the latter lives in
+"MCP.Server.Modern", an internal interface that this module does not
+re-export and that may change without notice; applications do not need it.
 -}
 module MCP.Server (
     module MCP.Server.Common,

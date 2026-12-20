@@ -19,11 +19,18 @@
 cabal run mcp-example                  -- HTTP with JWT auth
 cabal run mcp-example -- --simple-http -- HTTP without auth (local only)
 cabal run mcp-example -- --stdio       -- stdio transport
+cabal run mcp-example -- --simple-http --conformance -- plus the conformance suite's fixtures
 @
 
 In HTTP mode (default) the server starts on @http:\/\/localhost:8080\/mcp@ and
 prints a JWT bearer token to stdout.  In simple-http mode no authentication
-is performed — use this only locally or behind an authenticating proxy.
+is performed — use this only locally or behind an authenticating proxy; the
+server then only accepts browser requests from @localhost@ origins.
+
+Every mode serves both protocol revisions the library implements: the
+session-based @2025-06-18@ (clients start with @initialize@) and the
+stateless @2026-07-28@ (every request carries its protocol version and
+client capabilities in @_meta@; clients may start with @server\/discover@).
 
 = Features demonstrated
 
@@ -39,11 +46,21 @@ This single-file example covers every major capability of the library:
 * __Prompts__ — a @summarize@ prompt with a required @text@ argument, returning
   a multi-message conversation.
 * __Completions__ — auto-complete suggestions for prompt argument values.
-* __Logging__ — the server declares @LoggingCapability@ and supports
-  @logging\/setLevel@.
+* __Logging__ — legacy clients may call @logging\/setLevel@, which the
+  library answers; as the library sends no log notifications, the server
+  does not declare the @logging@ capability.
 * __Lifecycle hooks__ — @handleInit@ and @handleFinalize@ show how to run
   setup\/teardown logic around each session and request.
-* __Server instructions__ — a free-text string sent to clients on initialization.
+* __Server instructions__ — a free-text string sent to clients on
+  initialization (@2025-06-18@) and in @server\/discover@ (@2026-07-28@).
+* __Extensions__ — the server advertises the vendor extension
+  @com.example\/greetings@ and serves its method @greetings\/hello@ through
+  the catch-all 'fallbackHandler', for clients that declare the extension
+  ('requireClientCapabilities').
+* __Caching hints__ — results that revision @2026-07-28@ calls cacheable
+  (lists, @resources\/read@, @server\/discover@) tell clients they stay
+  fresh for five minutes ('mcp_cache_policy'), the lists for every user
+  and resource contents only for the same caller.
 
 = Architecture overview
 
@@ -61,10 +78,13 @@ This single-file example covers every major capability of the library:
 -}
 module Main where
 
+import Conformance
 import Control.Concurrent.MVar (newMVar)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (Value, object, toJSON, (.=))
 import Data.Aeson qualified as Aeson
+import Data.Aeson.Key qualified as Key
+import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Lazy qualified as BSL
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
@@ -230,9 +250,11 @@ exampleResources =
 
 -- | Handle @resources\/read@ requests.
 --
--- Routes by URI to return the appropriate content.  Unknown URIs get a 404
--- error via 'ProcessRPCError'.  URIs matching the @resource:\/\/example\/users\/{id}@
--- template are handled dynamically.
+-- Routes by URI to return the appropriate content.  Unknown URIs get the
+-- "resource not found" error of the request's protocol era via
+-- 'resourceNotFound' (@-32602@ in @2026-07-28@, @-32002@ in @2025-06-18@,
+-- both with the URI in @data@).  URIs matching the
+-- @resource:\/\/example\/users\/{id}@ template are handled dynamically.
 readResource :: ReadResourceParams -> MCPServerT (ProcessResult ReadResourceResult)
 readResource (ReadResourceParams req_uri) =
     case req_uri of
@@ -245,7 +267,7 @@ readResource (ReadResourceParams req_uri) =
             case T.stripPrefix "resource://example/users/" req_uri of
                 Just uid | not (T.null uid) ->
                     ok req_uri "application/json" (T.pack $ show $ object ["userId" .= uid, "name" .= ("User " <> uid)])
-                _ -> return $ ProcessRPCError 404 "Resource not found"
+                _ -> resourceNotFound req_uri
   where
     ok u mime txt =
         return $
@@ -331,7 +353,8 @@ getPrompt = \case
                     , messages = msgs
                     , _meta = Nothing
                     }
-    _ -> return $ ProcessRPCError 404 "Prompt not found"
+    -- Both revisions answer an unknown prompt name with invalid params.
+    _ -> return $ ProcessRPCError iNVALID_PARAMS "Prompt not found"
 
 -- ---------------------------------------------------------------------------
 -- Completions
@@ -378,38 +401,87 @@ handleComplete (CompleteParams _ref (CompletionArgument arg_name _) _ctx) =
 --
 -- Note that 'withToolHandlers' overwrites @listToolsHandler@ and
 -- @callToolHandler@, so it should be the outermost wrapper.
-exampleHandlers :: ProcessHandlers
-exampleHandlers =
-    withToolHandlers exampleTools $
+--
+-- With 'True' the fixtures of the MCP conformance suite (module
+-- "Conformance") are served as well.
+exampleHandlers :: Bool -> ProcessHandlers
+exampleHandlers conformance =
+    withToolHandlers (exampleTools <> extra conformanceTools) $
         defaultProcessHandlers
             { listResourcesHandler = Just $ \_ ->
                 return $
                     ProcessSuccess $
                         ListResourcesResult
-                            { resources = exampleResources
+                            { resources = exampleResources <> extra conformanceResources
                             , nextCursor = Nothing
                             , _meta = Nothing
                             }
-            , readResourceHandler = Just readResource
+            , readResourceHandler = Just $ \read_params@(ReadResourceParams u) ->
+                case (conformance, readConformanceResource u) of
+                    (True, Just res) -> return (ProcessSuccess res)
+                    _ -> readResource read_params
             , listPromptsHandler = Just $ \_ ->
                 return $
                     ProcessSuccess $
                         ListPromptsResult
-                            { prompts = examplePrompts
+                            { prompts = examplePrompts <> extra conformancePrompts
                             , nextCursor = Nothing
                             , _meta = Nothing
                             }
-            , getPromptHandler = Just getPrompt
+            , getPromptHandler = Just $ \prompt_params ->
+                case (conformance, getConformancePrompt prompt_params) of
+                    (True, Just res) -> return (ProcessSuccess res)
+                    _ -> getPrompt prompt_params
             , listResourceTemplatesHandler = Just $ \_ ->
                 return $
                     ProcessSuccess $
                         ListResourceTemplatesResult
-                            { resourceTemplates = exampleResourceTemplates
+                            { resourceTemplates = exampleResourceTemplates <> extra conformanceResourceTemplates
                             , nextCursor = Nothing
                             , _meta = Nothing
                             }
             , completeHandler = Just handleComplete
+            , fallbackHandler = Just greetingsExtension
             }
+  where
+    extra :: [a] -> [a]
+    extra xs = if conformance then xs else []
+
+-- ---------------------------------------------------------------------------
+-- An extension, served by the catch-all handler
+-- ---------------------------------------------------------------------------
+
+-- | Identifier of the example's vendor extension, advertised in the
+-- @extensions@ of the server capabilities.
+greetingsExtensionId :: Text
+greetingsExtensionId = "com.example/greetings"
+
+-- | The catch-all 'fallbackHandler': it receives every request the library
+-- has no handler for, here the extension method @greetings\/hello@.
+--
+-- 'requireClientCapabilities' answers a client that did not declare the
+-- extension in its capabilities with @-32021@ and the missing capability
+-- (in revision @2026-07-28@, where every request declares them; on the
+-- legacy HTTP transport they are unknown, and the handler runs).
+-- 'getRequestContext' tells the protocol era and the client's own settings
+-- for the extension.  Declining ('Nothing') lets the library answer
+-- @-32601@ (method not found).
+greetingsExtension :: Text -> Value -> MCPServerT (Maybe (ProcessResult Value))
+greetingsExtension "greetings/hello" hello_params =
+    fmap Just $
+        requireClientCapabilities (object ["extensions" .= object [Key.fromText greetingsExtensionId .= object []]]) $ do
+            ctx <- getRequestContext
+            let who = case hello_params of
+                    Aeson.Object o | Just (Aeson.String n) <- KM.lookup "name" o -> n
+                    _ -> "world"
+                era = maybe "unknown" (T.pack . show . request_era) ctx
+            return $
+                ProcessSuccess $
+                    object
+                        [ "greeting" .= ("Hello, " <> who <> "!")
+                        , "era" .= era
+                        ]
+greetingsExtension _ _ = return Nothing
 
 -- ---------------------------------------------------------------------------
 -- Server capabilities
@@ -419,18 +491,22 @@ exampleHandlers =
 --
 -- The client receives these during the @initialize@ handshake so it knows
 -- which methods are available.  Setting a capability to 'Nothing' means the
--- server does not support it; setting @listChanged = Just True@ advertises
--- that the server may send @notifications\/tools\/list_changed@ at runtime.
+-- server does not support it.  The library sends neither change
+-- notifications nor log messages, so the example declares no
+-- @listChanged@ and no @logging@ capability: a server should only
+-- advertise what it honours.
 exampleCapabilities :: ServerCapabilities
 exampleCapabilities =
     ServerCapabilities
-        { logging = Just LoggingCapability
+        { logging = Nothing
         , prompts = Just PromptsCapability{listChanged = Nothing}
         , resources = Just ResourcesCapability{listChanged = Nothing, subscribe = Nothing}
-        , tools = Just ToolsCapability{listChanged = Just True}
+        , tools = Just ToolsCapability{listChanged = Nothing}
         , completions = Just CompletionsCapability
         , experimental = Nothing
-        , extensions = Nothing
+        , -- MCP extensions (revision 2026-07-28), keyed by identifier, each
+          -- with its settings; served by 'greetingsExtension'.
+          extensions = Just (Map.fromList [(greetingsExtensionId, object [])])
         }
 
 -- ---------------------------------------------------------------------------
@@ -478,34 +554,51 @@ handleFinalize st = return st{currentUser = Nothing}
 main :: IO ()
 main = do
     args <- getArgs
+    let conformance = "--conformance" `elem` args
     if "--stdio" `elem` args
-        then mainStdio
+        then mainStdio conformance
         else
             if "--simple-http" `elem` args
-                then mainSimpleHTTP
-                else mainHTTP
+                then mainSimpleHTTP conformance
+                else mainHTTP conformance
+
+-- | Settings every mode shares: debug logging of requests and responses,
+-- and caching hints for the results revision @2026-07-28@ calls cacheable.
+-- The example's tools, resources and prompts do not change while it runs,
+-- so clients may keep them for five minutes.  The lists are the same for
+-- every user ('CachePublic'); resource contents are kept private, the safe
+-- choice when they could depend on the caller.
+withServerSettings :: MCPServerState -> MCPServerState
+withServerSettings st =
+    st
+        { mcp_log_level = Just Debug
+        , mcp_cache_policy = \rpc_method ->
+            if rpc_method == "resources/read"
+                then CachePolicy 300000 CachePrivate
+                else CachePolicy 300000 CachePublic
+        }
 
 -- | Run in stdio transport mode.
 --
 -- Reads JSON-RPC messages from stdin and writes responses to stdout.
 -- There is no JWT authentication — the caller is trusted.
 -- Debug/log output goes to stderr so it doesn't interfere with the protocol.
-mainStdio :: IO ()
-mainStdio = do
+mainStdio :: Bool -> IO ()
+mainStdio conformance = do
     hSetBuffering stderr LineBuffering
 
     let impl = Implementation "mcp-example" "0.1.0" (Just "Example MCP Server")
     let server_instructions = Just "This is an example MCP server. It provides echo, add, and current-time tools, sample resources, a summarize prompt, and completions."
     let initial_state =
-            (initMCPServerState
-                (ExampleState Nothing) -- initial handler state
-                Nothing -- no handler init in stdio mode (no JWT user)
-                (Just handleFinalize) -- lifecycle: after each request
-                exampleCapabilities -- what we support
-                impl -- server name + version
-                server_instructions -- instructions for clients
-                exampleHandlers -- all our handlers
-            ){mcp_log_level = Just Debug}
+            withServerSettings $
+                initMCPServerState
+                    (ExampleState Nothing) -- initial handler state
+                    Nothing -- no handler init in stdio mode (no JWT user)
+                    (Just handleFinalize) -- lifecycle: after each request
+                    exampleCapabilities -- what we support
+                    impl -- server name + version
+                    server_instructions -- instructions for clients
+                    (exampleHandlers conformance) -- all our handlers
 
     serveStdio stdin stdout initial_state
 
@@ -517,8 +610,8 @@ mainStdio = do
 -- @
 -- cabal run mcp-example -- --simple-http
 -- @
-mainSimpleHTTP :: IO ()
-mainSimpleHTTP = do
+mainSimpleHTTP :: Bool -> IO ()
+mainSimpleHTTP conformance = do
     hSetBuffering stdout LineBuffering
 
     port <- maybe 8080 read <$> lookupEnv "PORT"
@@ -527,32 +620,34 @@ mainSimpleHTTP = do
     let server_instructions = Just "This is an example MCP server using the SimpleHTTP transport. It provides echo, add, and current-time tools, sample resources, a summarize prompt, and completions."
 
     let initial_state =
-            (initMCPServerState
-                (ExampleState Nothing) -- initial handler state
-                Nothing -- no handler init (no user type in SimpleHTTP)
-                (Just handleFinalize) -- lifecycle: after each request
-                exampleCapabilities -- what we support
-                impl -- server name + version
-                server_instructions -- instructions for clients
-                exampleHandlers -- all our handlers
-            ){mcp_log_level = Just Debug}
+            ( withServerSettings $
+                initMCPServerState
+                    (ExampleState Nothing) -- initial handler state
+                    Nothing -- no handler init (no user type in SimpleHTTP)
+                    (Just handleFinalize) -- lifecycle: after each request
+                    exampleCapabilities -- what we support
+                    impl -- server name + version
+                    server_instructions -- instructions for clients
+                    (exampleHandlers conformance) -- all our handlers
+            )
+                { -- No authentication: only accept browser requests from
+                  -- this machine (requests without Origin pass).
+                  mcp_origin_policy = OriginAllow loopbackOrigin
+                }
     state_var <- newMVar initial_state
 
     putStrLn "=== Example MCP Server (SimpleHTTP) ==="
     putStrLn $ "Listening on http://localhost:" <> show port <> "/mcp"
     putStrLn "WARNING: No authentication — only use locally or behind an authenticating proxy."
     putStrLn ""
-    putStrLn "Example curl:"
-    putStrLn $ "  curl -X POST http://localhost:" <> show port <> "/mcp \\"
-    putStrLn "    -H 'Content-Type: application/json' \\"
-    putStrLn "    -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"curl\",\"version\":\"1.0\"}}}'"
+    printCurlExamples port []
 
     let app = simpleHttpApp state_var
     Warp.run port app
 
 -- | Run in HTTP mode with JWT authentication.
-mainHTTP :: IO ()
-mainHTTP = do
+mainHTTP :: Bool -> IO ()
+mainHTTP conformance = do
     -- Use line buffering so output is visible immediately when piped.
     hSetBuffering stdout LineBuffering
 
@@ -567,19 +662,24 @@ mainHTTP = do
 
     -- Create the initial server state.  initMCPServerState sets sensible
     -- defaults: not yet initialized, log level Warning, empty pending responses,
-    -- no Origin restriction (set mcp_origin_validator for a server a browser
-    -- can reach).
-    -- We override the log level to Debug so all requests/responses are logged.
+    -- and every request that carries an Origin header (a browser) refused.
+    -- We override the log level to Debug so all requests/responses are logged,
+    -- and accept browser pages served from this machine.  Bearer tokens are
+    -- not sent by a browser on its own, so OriginAllowAny would also be
+    -- defensible here; the narrower policy costs nothing.
     let initial_state =
-            (initMCPServerState
-                (ExampleState Nothing) -- initial handler state
-                (Just handleInit) -- lifecycle: on initialize
-                (Just handleFinalize) -- lifecycle: after each request
-                exampleCapabilities -- what we support
-                impl -- server name + version
-                server_instructions -- instructions for clients
-                exampleHandlers -- all our handlers
-            ){mcp_log_level = Just Debug}
+            ( withServerSettings $
+                initMCPServerState
+                    (ExampleState Nothing) -- initial handler state
+                    (Just handleInit) -- lifecycle: on a legacy initialize
+                    (Just handleFinalize) -- lifecycle: after each request
+                    exampleCapabilities -- what we support
+                    impl -- server name + version
+                    server_instructions -- instructions for clients
+                    (exampleHandlers conformance) -- all our handlers
+            )
+                { mcp_origin_policy = OriginAllow loopbackOrigin
+                }
     state_var <- newMVar initial_state
 
     -- Generate a fresh JWK key for signing tokens.
@@ -602,15 +702,36 @@ mainHTTP = do
             putStrLn "Bearer token for testing:"
             putStrLn $ T.unpack token_str
             putStrLn ""
-            putStrLn "Example curl:"
-            putStrLn $ "  curl -X POST http://localhost:" <> show port <> "/mcp \\"
-            putStrLn "    -H 'Content-Type: application/json' \\"
-            putStrLn $ "    -H 'Authorization: Bearer " <> T.unpack token_str <> "' \\"
-            putStrLn "    -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"curl\",\"version\":\"1.0\"}}}'"
+            printCurlExamples port ["Authorization: Bearer " <> T.unpack token_str]
 
     -- Build the Servant application and start Warp.
     let app = serveWithContext (Proxy @MCPAPI) ctx (mcpAPI state_var)
     Warp.run port app
+
+-- | Print a curl command for each protocol revision: a legacy
+-- (@2025-06-18@) @initialize@, and a stateless (@2026-07-28@)
+-- @server\/discover@, whose protocol version and client capabilities travel
+-- in @_meta@ and in the @MCP-Protocol-Version@ and @Mcp-Method@ headers.
+printCurlExamples :: Int -> [String] -> IO ()
+printCurlExamples port extra_headers = do
+    let start = "  curl -X POST http://localhost:" <> show port <> "/mcp \\"
+        header h = putStrLn ("    -H '" <> h <> "' \\")
+    putStrLn "Example curl, protocol 2025-06-18 (session-based, starts with initialize):"
+    putStrLn start
+    mapM_ header ("Content-Type: application/json" : "Accept: application/json, text/event-stream" : extra_headers)
+    putStrLn "    -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"curl\",\"version\":\"1.0\"}}}'"
+    putStrLn ""
+    putStrLn "Example curl, protocol 2026-07-28 (stateless, every request carries _meta):"
+    putStrLn start
+    mapM_
+        header
+        ( "Content-Type: application/json"
+            : "Accept: application/json, text/event-stream"
+            : "MCP-Protocol-Version: 2026-07-28"
+            : "Mcp-Method: server/discover"
+            : extra_headers
+        )
+    putStrLn "    -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}'"
 
 -- ---------------------------------------------------------------------------
 -- JSON value helpers

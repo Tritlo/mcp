@@ -80,6 +80,7 @@ module MCP.Protocol (
     CreateMessageResult (..),
     ListRootsResult (..),
     ElicitResult (..),
+    DiscoverResult (..),
 
     -- * Notification Types
     CancelledNotification (..),
@@ -104,8 +105,28 @@ module MCP.Protocol (
     ServerNotification (..),
 
     -- * MCP Constants
+
+    -- ** Protocol revisions
     pROTOCOL_VERSION,
+    mODERN_PROTOCOL_VERSION,
+    sUPPORTED_MODERN_PROTOCOL_VERSIONS,
+    sUPPORTED_LEGACY_PROTOCOL_VERSIONS,
+    sUPPORTED_PROTOCOL_VERSIONS,
+
+    -- ** Error codes
     sERVER_NOT_INITIALIZED,
+    rESOURCE_NOT_FOUND,
+    hEADER_MISMATCH,
+    mISSING_REQUIRED_CLIENT_CAPABILITY,
+    uNSUPPORTED_PROTOCOL_VERSION,
+
+    -- ** Reserved @_meta@ keys (revision @2026-07-28@)
+    mETA_PROTOCOL_VERSION,
+    mETA_CLIENT_CAPABILITIES,
+    mETA_CLIENT_INFO,
+    mETA_LOG_LEVEL,
+    mETA_SERVER_INFO,
+    mETA_SUBSCRIPTION_ID,
 ) where
 
 import Control.Applicative ((<|>))
@@ -768,6 +789,37 @@ data ListRootsResult = ListRootsResult
 
 $(deriveJSON mcpParseOpts ''ListRootsResult)
 
+{- | The server's answer to @server\/discover@ (revision @2026-07-28@): the
+protocol versions it accepts in a request's @_meta@, its capabilities and
+its instructions.  A discover result is cacheable, so it carries the
+caching hints @ttlMs@ and @cacheScope@, and like every result of that
+revision a @resultType@.
+
+The server identifies itself in
+@_meta[\"io.modelcontextprotocol\/serverInfo\"]@ (see @mETA_SERVER_INFO@),
+not in a member of its own.
+-}
+data DiscoverResult = DiscoverResult
+    { supportedVersions :: [Text]
+    {- ^ Protocol versions the server supports; the client chooses one of
+    them for its requests.
+    -}
+    , capabilities :: ServerCapabilities
+    -- ^ The capabilities of the server, @extensions@ included.
+    , instructions :: Maybe Text
+    -- ^ Natural-language guidance on how to use the server, if any.
+    , resultType :: Text
+    -- ^ Always @\"complete\"@ for a discover result.
+    , ttlMs :: Int
+    -- ^ How long, in milliseconds, the client may consider the result fresh (@>= 0@).
+    , cacheScope :: CacheScope
+    -- ^ Who may cache the result.
+    , _meta :: Maybe Metadata
+    }
+    deriving stock (Show, Eq, Generic)
+
+$(deriveJSON mcpParseOpts ''DiscoverResult)
+
 -- * Notification Types
 
 {- | Cancelled notification parameters.
@@ -1112,17 +1164,107 @@ instance FromJSON ServerNotification where
             <|> (ToolListChangedNotif <$> parseJSON v)
             <|> (LoggingMessageNotif <$> parseJSON v)
 
-{- | MCP protocol version string.
+{- | The session-based (legacy) protocol revision this implementation
+negotiates: @2025-06-18@.  A server answers @initialize@ with it.
 
-Indicates the version of the Model Context Protocol
-that this implementation supports.
+See 'mODERN_PROTOCOL_VERSION' for the stateless revision.
 -}
 pROTOCOL_VERSION :: Text
 pROTOCOL_VERSION = "2025-06-18"
 
--- | JSON-RPC error code for requests received before the server has been initialized (-32002).
+{- | The stateless (modern) protocol revision this implementation speaks:
+@2026-07-28@.  A request of that revision names it in
+@_meta[\"io.modelcontextprotocol\/protocolVersion\"]@ and, on HTTP, in the
+@MCP-Protocol-Version@ header.
+-}
+mODERN_PROTOCOL_VERSION :: Text
+mODERN_PROTOCOL_VERSION = "2026-07-28"
+
+{- | The stateless revisions a request may name in its @_meta@:
+@[\"2026-07-28\"]@.
+-}
+sUPPORTED_MODERN_PROTOCOL_VERSIONS :: [Text]
+sUPPORTED_MODERN_PROTOCOL_VERSIONS = [mODERN_PROTOCOL_VERSION]
+
+{- | The session-based revisions a server negotiates with @initialize@:
+@[\"2025-06-18\"]@ ('pROTOCOL_VERSION').
+-}
+sUPPORTED_LEGACY_PROTOCOL_VERSIONS :: [Text]
+sUPPORTED_LEGACY_PROTOCOL_VERSIONS = [pROTOCOL_VERSION]
+
+{- | Every revision the server supports, the stateless ones first:
+@[\"2026-07-28\", \"2025-06-18\"]@.  This is the list reported in
+@server\/discover@ (@supportedVersions@) and in an unsupported-version error
+(@data.supported@), as the versioning page of @2026-07-28@ shows it (a
+modern revision next to an @initialize@-era one).  Only the stateless ones
+can be named in a request's @_meta@; the session-based ones are negotiated
+with @initialize@.
+-}
+sUPPORTED_PROTOCOL_VERSIONS :: [Text]
+sUPPORTED_PROTOCOL_VERSIONS =
+    sUPPORTED_MODERN_PROTOCOL_VERSIONS <> sUPPORTED_LEGACY_PROTOCOL_VERSIONS
+
+{- | JSON-RPC error code for requests received before the server has been
+initialized (-32002).  Revisions up to @2025-11-25@ also used it for a
+resource that does not exist; revision @2026-07-28@ forbids emitting it.
+-}
 sERVER_NOT_INITIALIZED :: Int
 sERVER_NOT_INITIALIZED = -32002
+
+{- | JSON-RPC error code for a resource that does not exist in revisions up
+to @2025-11-25@ (-32002, the same number as 'sERVER_NOT_INITIALIZED').
+Revision @2026-07-28@ uses @-32602@ (invalid params) instead and forbids
+-32002.
+-}
+rESOURCE_NOT_FOUND :: Int
+rESOURCE_NOT_FOUND = -32002
+
+{- | @HeaderMismatch@ (-32020, revision @2026-07-28@): the HTTP headers of a
+request do not match its body, or a required header is missing or
+malformed.  Sent with HTTP status @400@.
+-}
+hEADER_MISMATCH :: Int
+hEADER_MISMATCH = -32020
+
+{- | @MissingRequiredClientCapability@ (-32021, revision @2026-07-28@):
+processing the request needs a client capability the request did not
+declare.  @data.requiredCapabilities@ is a @ClientCapabilities@ object
+naming the missing capabilities.  Sent with HTTP status @400@.
+-}
+mISSING_REQUIRED_CLIENT_CAPABILITY :: Int
+mISSING_REQUIRED_CLIENT_CAPABILITY = -32021
+
+{- | @UnsupportedProtocolVersion@ (-32022, revision @2026-07-28@): the server
+does not implement the protocol version the request names.  @data@ holds
+@supported@ (the versions it does implement) and @requested@.  Sent with
+HTTP status @400@.
+-}
+uNSUPPORTED_PROTOCOL_VERSION :: Int
+uNSUPPORTED_PROTOCOL_VERSION = -32022
+
+-- | @_meta@ key of a request's protocol version (required in revision @2026-07-28@).
+mETA_PROTOCOL_VERSION :: Text
+mETA_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
+
+-- | @_meta@ key of a request's client capabilities (required in revision @2026-07-28@).
+mETA_CLIENT_CAPABILITIES :: Text
+mETA_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
+
+-- | @_meta@ key of a request's client name and version (optional).
+mETA_CLIENT_INFO :: Text
+mETA_CLIENT_INFO = "io.modelcontextprotocol/clientInfo"
+
+-- | @_meta@ key of the log level a request asks for (optional).
+mETA_LOG_LEVEL :: Text
+mETA_LOG_LEVEL = "io.modelcontextprotocol/logLevel"
+
+-- | @_meta@ key of a result's server name and version.
+mETA_SERVER_INFO :: Text
+mETA_SERVER_INFO = "io.modelcontextprotocol/serverInfo"
+
+-- | @_meta@ key that ties a notification to its @subscriptions\/listen@ request.
+mETA_SUBSCRIPTION_ID :: Text
+mETA_SUBSCRIPTION_ID = "io.modelcontextprotocol/subscriptionId"
 
 {- | Primitive schema definitions that only allow primitive types without nested objects or arrays.
 

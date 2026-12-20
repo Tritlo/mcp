@@ -726,16 +726,39 @@ lifecycleSpec = describe "lifecycle on HTTP" $ do
                 -- depended on.
                 mcp_server_initialized <$> readMVar st `shouldReturn` True
 
--- | The optional @Origin@ validator ('mcp_origin_validator').
+-- | The @Origin@ policy ('mcp_origin_policy').
 originSpec :: Spec
 originSpec = describe "Origin validation" $ do
     forM_ [authTransport, simpleTransport] $ \t ->
         describe (transport_name t) $ do
-            describe "without a validator" $ around (withTransport t) $
+            describe "by default" $ around (withTransport t) $ do
+                it "refuses any Origin, the loopback one included" $ \(app, auth, st) -> do
+                    forM_ ["https://evil.example", "http://localhost:3000", "null"] $ \o -> do
+                        resp <- postJSON app (("Origin", o) : auth) (toJSON createInitializeRequest)
+                        statusOf resp `shouldBe` 403
+                    mcp_server_initialized <$> readMVar st `shouldReturn` False
+                it "lets a request without Origin through" $ \(app, auth, _) -> do
+                    resp <- postJSON app auth (toJSON createPingRequest)
+                    statusOf resp `shouldBe` 200
+
+            describe "OriginAllowAny" $ around (withPolicy OriginAllowAny t) $
                 it "lets any Origin through" $ \(app, auth, _) -> do
                     let hdrs = ("Origin", "https://evil.example") : auth
                     resp <- postJSON app hdrs (toJSON createPingRequest)
                     statusOf resp `shouldBe` 200
+
+            describe "OriginAllow loopbackOrigin" $ around (withPolicy (OriginAllow loopbackOrigin) t) $ do
+                it "accepts loopback origins" $ \(app, auth, _) ->
+                    forM_ ["http://localhost", "http://localhost:5173", "https://127.0.0.1:8443", "http://[::1]:80"] $ \o -> do
+                        resp <- postJSON app (("Origin", o) : auth) (toJSON createPingRequest)
+                        statusOf resp `shouldBe` 200
+                it "refuses other origins" $ \(app, auth, _) ->
+                    forM_ ["http://localhost.evil.example", "http://evil.example", "http://localhost:80x", "file://localhost", "null"] $ \o -> do
+                        resp <- postJSON app (("Origin", o) : auth) (toJSON createPingRequest)
+                        statusOf resp `shouldBe` 403
+                it "refuses a request whose second Origin is not accepted" $ \(app, auth, _) -> do
+                    resp <- postJSON app ([("Origin", "http://localhost"), ("Origin", "http://evil.example")] <> auth) (toJSON createPingRequest)
+                    statusOf resp `shouldBe` 403
 
             describe "with a validator" $ around (withOriginTransport t) $ do
                 it "processes a request from an accepted Origin" $ \(app, auth, _) -> do
@@ -776,6 +799,11 @@ originSpec = describe "Origin validation" $ do
   where
     withOriginTransport t k = do
         st <- newState
-        modifyMVar_ st $ \s -> pure s{mcp_origin_validator = Just (== "https://app.example")}
+        modifyMVar_ st $ \s -> pure s{mcp_origin_policy = OriginAllow (== "https://app.example")}
+        (app, auth) <- transport_app t st
+        k (app, auth, st)
+    withPolicy policy t k = do
+        st <- newState
+        modifyMVar_ st $ \s -> pure s{mcp_origin_policy = policy}
         (app, auth) <- transport_app t st
         k (app, auth, st)

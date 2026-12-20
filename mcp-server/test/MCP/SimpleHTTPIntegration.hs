@@ -90,7 +90,10 @@ createSimpleHTTPTestState = do
             , mcp_implementation = impl
             , mcp_instructions = Nothing
             , mcp_process_handlers = processHandlers
-            , mcp_origin_validator = Nothing
+            , mcp_origin_policy = OriginRejectAll
+            , mcp_cache_policy = const defaultCachePolicy
+            , mcp_error_data = Nothing
+            , mcp_listen_max_lifetime_ms = Just 1800000
             }
 
 -- ---------------------------------------------------------------------------

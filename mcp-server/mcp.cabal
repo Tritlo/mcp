@@ -1,6 +1,6 @@
 cabal-version: 2.2
 name: mcp
-version: 0.3.2.0
+version: 0.4.0.0
 license: MPL-2.0
 license-file: LICENSE
 copyright: (c) 2025 DPella AB
@@ -21,9 +21,12 @@ description:
   protocol types from @mcp-types@ for convenience.
   .
   MCP is a protocol that enables seamless communication between AI models and
-  external tools, resources, and services. This implementation supports MCP
-  protocol version 2025-06-18 with full compatibility for resources, tools,
-  prompts, completions, elicitation, and all standard MCP message types.
+  external tools, resources, and services. This implementation serves two MCP
+  protocol revisions side by side on the same endpoint: the session-based
+  2025-06-18 (resources, tools, prompts, completions, elicitation and the
+  other message types of that revision) and the stateless 2026-07-28
+  (server/discover, per-request metadata, caching hints, extensions), telling
+  them apart per request.
   .
   Three transports are provided: HTTP with authentication via
   @servant-auth-server@ (the scheme, e.g. JWT, is chosen by the application
@@ -31,7 +34,8 @@ description:
   transport for local development or use behind a reverse proxy, and a
   stdio transport for subprocess-based integrations.  The HTTP transports
   implement the Streamable HTTP transport at the @/mcp@ endpoint (SSE
-  responses to requests, @202@ for notifications and responses, @405@ for
+  responses to 2025-06-18 requests, JSON responses to 2026-07-28 requests
+  with header validation, @202@ for notifications and responses, @405@ for
   @GET@, optional @Origin@ validation). An extensible handler framework
   (@ProcessHandlers@, @ToolHandler@) allows implementing custom MCP servers
   with minimal boilerplate.
@@ -69,18 +73,20 @@ library
     MCP.Server.Common
     MCP.Server.HTTP
     MCP.Server.HTTP.Internal
+    MCP.Server.Modern
     MCP.Server.Stdio
 
   build-depends:
     aeson >=2.1 && <2.3,
     base >=4.18 && <4.22,
+    base64-bytestring >=1.2 && <1.3,
     bytestring >=0.11 && <0.13,
     case-insensitive >=1.2 && <1.3,
     containers >=0.6 && <0.8,
     entropy >=0.4.1 && <0.5,
     http-media >=0.8 && <0.9,
     http-types >=0.12 && <0.13,
-    mcp-types >=0.1.0 && <0.2,
+    mcp-types >=0.2 && <0.3,
     mtl >=2.2 && <2.4,
     servant >=0.19 && <0.21,
     servant-auth-server >=0.4 && <0.5,
@@ -117,6 +123,7 @@ test-suite test-mcp
     MCP.FallbackHandlerSpec
     MCP.HTTPConformance
     MCP.Integration
+    MCP.ModernEraSpec
     MCP.RequestContextSpec
     MCP.SimpleHTTPIntegration
     MCP.StdioIntegration
@@ -135,7 +142,7 @@ test-suite test-mcp
     http-types >=0.12 && <0.13,
     jose >=0.10 && <0.12,
     mcp,
-    mcp-types >=0.1.0 && <0.2,
+    mcp-types >=0.2 && <0.3,
     mtl >=2.2 && <2.4,
     process >=1.6 && <1.8,
     servant >=0.19 && <0.21,

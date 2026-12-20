@@ -1,19 +1,121 @@
 # Changelog
 
-## Unreleased
+## 0.4.0.0
+
+This release brings the library from MCP revision `2025-06-18` to serving
+`2025-06-18` and the stateless `2026-07-28` side by side. It collects the
+breaking changes of four steps: the configurable authentication scheme, the
+rewritten HTTP transport core, the extension points (request context,
+catch-all handler, `extensions`), and the new revision. Requires
+`mcp-types` 0.2.
 
 ### Added
-- Optional `Origin` validation for the HTTP transports: the new field
-  `mcp_origin_validator :: Maybe (Text -> Bool)` of `MCPServerState`. When it
-  is `Just allowed`, a request whose `Origin` header is present and not
-  accepted by `allowed` (or not valid UTF-8) is answered with
-  `403 Forbidden` before it is processed; requests without `Origin` pass. On
-  the authenticated transport authentication is checked first. The default
-  (`initMCPServerState`) is `Nothing`, so existing deployments are not
-  restricted. The 2025-06-18 specification requires servers to validate
-  `Origin` against DNS rebinding; set it for any server a browser can reach,
-  and in particular restrict a `simpleHttpApp` server on localhost to
-  localhost origins.
+- **MCP revision `2026-07-28`** (the stateless, "modern" era), served next to
+  `2025-06-18` on the same endpoint, by both HTTP transports and by stdio,
+  with the same handlers. A request is modern when its `params._meta` names
+  `io.modelcontextprotocol/protocolVersion` or its method is
+  `server/discover` (on HTTP also when its `MCP-Protocol-Version` header
+  names `2026-07-28`); every other request is served as before. For a modern
+  request:
+  - checked in this order: the `_meta` protocol version present and a
+    string (`-32602`, HTTP `400`); on HTTP the headers against the body,
+    `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` for `tools/call`,
+    `prompts/get` and `resources/read` (Base64 sentinel values decoded; a
+    missing, mismatched, malformed or repeated-with-different-values header
+    is `-32020` with `400`; a body without the string `name` / `uri` is
+    `-32602`); the version (`-32022` with `data.supported` and
+    `data.requested` and `400`, whatever else `_meta` lacks); the rest of
+    `_meta` (`clientCapabilities` required, `logLevel` optional; `-32602`);
+    on HTTP an `Accept` without `application/json` is `406`;
+  - the `_meta` becomes the request context (`ModernEra`, version, typed and
+    raw capabilities, log level, headers); nothing stored by a legacy
+    `initialize` or `logging/setLevel` is read or changed, and
+    `mcp_handler_init` does not run;
+  - the answer is one JSON-RPC response with `Content-Type:
+    application/json` (HTTP `404` for `-32601`, `400` for `-32020`, `-32021`,
+    `-32022`, `200` otherwise); a request id of `null` is `-32600`, sent
+    without an `id` member, and so is any other error whose id cannot be
+    read when the `MCP-Protocol-Version` header names `2026-07-28`;
+    messages quote client values shortened (`quoteClientValue`);
+  - `server/discover` is answered by the library (`supportedVersions:
+    ["2026-07-28", "2025-06-18"]`, the stateless revision first, capabilities
+    with `extensions`, instructions, caching hints, server info); `-32022`
+    reports the same list, and for a revision supported only through
+    `initialize` says so and adds `data.initializeOnly`;
+  - `initialize`, `ping`, `logging/setLevel`, `resources/subscribe` and
+    `resources/unsubscribe` are `-32601`;
+  - `subscriptions/listen` is `-32601` when the server advertises nothing to
+    subscribe to (a deliberate reading of the schema's
+    `MethodNotFoundError`), `-32602` without a `notifications` object, and
+    `-32602` when a known member of it has the wrong type (`null` counts as
+    absent), and otherwise
+    acknowledged with an empty filter on an SSE stream with keep-alive
+    comments every 15 seconds, which the server ends gracefully (the
+    response to the listen request) after `mcp_listen_max_lifetime_ms`
+    (default 30 minutes) unless the client closes it first; stdio sends the
+    acknowledgement only;
+  - results carry `resultType: "complete"`,
+    `_meta["io.modelcontextprotocol/serverInfo"]`, and on the cacheable
+    methods `ttlMs` and `cacheScope` from `mcp_cache_policy`, each only
+    where the result does not have it (only a raw `fallbackHandler` result
+    can); `_meta` objects stay `_meta`; a result that is neither an object
+    nor `null` is `-32603`;
+  - `withToolHandlers` checks the `Mcp-Param-*` headers of tools whose input
+    schema marks parameters with `x-mcp-header` (`paramHeaderMismatch`,
+    `-32020`); invalid annotations are neither enforced nor published
+    (`headerAnnotationProblems`, `schemaHeaderAnnotationProblems`,
+    `sanitizeHeaderAnnotations`);
+  - the error codes the revision forbids are not sent: a handler's `-32002`
+    becomes `-32602`, `-32042` and undefined codes from `-32099` to `-32020`
+    become `-32603`;
+  - a handler's `ProcessClientInput` ends the request with `-32021` (the
+    client did not declare `sampling`, `elicitation` or `roots`) or `-32603`:
+    the revision has no server-to-client requests, and multi round-trip
+    requests are not supported yet.
+- `MCP.Server.Modern`: what the transports share for the new revision
+  (`requestEra`, `requestMetaVersion`, `parseRequestMeta`,
+  `modernRequestContext`, `unsupportedVersionError`, `runModernRequest`,
+  `discoverResult`, `subscriptionClosure`, `modernResultValue`,
+  `modernErrorInfo`, `clientInputUnsupported`, ...). An internal, unstable
+  interface, not re-exported by `MCP.Server`; applications do not need it.
+- Caching hints by method: the `MCPServerState` field
+  `mcp_cache_policy :: Text -> CachePolicy` (`CachePolicy` is a record of
+  `cache_ttl_ms` and `cache_scope`; default `const defaultCachePolicy`,
+  `0` and `CachePrivate`), sent as `ttlMs` and `cacheScope` on the cacheable
+  results of modern requests.
+- `mcp_listen_max_lifetime_ms :: Maybe Int` on `MCPServerState` (default
+  30 minutes, `Nothing` for no limit): the longest a `subscriptions/listen`
+  stream stays open on HTTP.
+- Error helpers in `MCP.Server.Common`: `rpcErrorWithData` (a JSON-RPC error
+  with `data`, carried in the new state field `mcp_error_data` together with
+  the code and message it belongs to, attached by the transports, via
+  `takeErrorData`, only when the request ends with exactly that error, and
+  cleared at the end of every request step whatever its outcome,
+  `withClearedErrorData`),
+  `resourceNotFound` (`-32602` in the modern era, `-32002` in the legacy
+  one, both with the URI in `data`), `requireClientCapabilities` and
+  `missingClientCapabilities` (`-32021` with `data.requiredCapabilities` in
+  the modern era; `-32602` with the same `data` for a legacy client whose
+  capabilities are known, on stdio).
+- HTTP header helpers in `MCP.Server.Common`: `requestHeaderValue` (every
+  occurrence decoded, repeats with different values rejected),
+  `decodeHeaderValue`, `paramHeaderMismatch`.
+- `MCP.Server.HTTP.Internal`: `modernHeaderMismatch`, the re-exported
+  `decodeHeaderValue`, and the `MCPEventStream` step `EventKeepAlive`.
+- The example server advertises a vendor extension served by the
+  `fallbackHandler`, sets caching hints by method, accepts only loopback
+  browser origins, no longer advertises `listChanged` or `logging` (the
+  library honours neither), and has a `--conformance` mode with the fixtures
+  of the official MCP conformance suite (including an `x-mcp-header` tool).
+- `Origin` validation for the HTTP transports: the `MCPServerState` field
+  `mcp_origin_policy :: OriginPolicy` (`OriginRejectAll`, the default;
+  `OriginAllow predicate`; `OriginAllowAny`) and the predicate
+  `loopbackOrigin` (http and https on `localhost`, `127.0.0.1`, `[::1]`, any
+  port). A request whose `Origin` header the policy does not accept (or
+  that is not valid UTF-8) is answered with `403 Forbidden` before its body
+  is read; requests without `Origin` pass. On the authenticated transport
+  authentication is checked first. Both revisions require servers to
+  validate `Origin` against DNS rebinding; see Changed for the default.
 - `clientInputErrorInfo` in `MCP.Server.Common`: the error a request ends
   with when the client answers its server-to-client request with an error.
 - Per-request context for handlers, read with
@@ -23,11 +125,12 @@
   the client capabilities (typed, and the raw JSON), the requested log level
   and the HTTP request headers; each is `Nothing` when unknown. Every
   transport sets it before a handler runs, including the continuation of a
-  `ProcessClientInput`, and clears it afterwards, also when the handler
-  fails or throws. In this version every request is `LegacyEra`; the HTTP
-  transports fill in the headers and the `MCP-Protocol-Version` header's
-  value (client capabilities are unknown there: there are no sessions), the
-  stdio transport the version and capabilities of `initialize`. Also new:
+  `ProcessClientInput`, and restores the previous context afterwards (none,
+  between requests), also when the handler fails or throws. For a legacy request the HTTP transports fill in the
+  headers and the `MCP-Protocol-Version` header's value (client
+  capabilities are unknown there: there are no sessions), the stdio
+  transport the version and capabilities of `initialize`; a modern request's
+  context comes from its `_meta` (see above). Also new:
   `redactCredentialHeaders` (the `Show` instance of `RequestContext` uses it,
   as the headers include credentials such as `Authorization`; the field
   itself is unfiltered, and the redaction is best-effort by header name),
@@ -65,6 +168,44 @@
   the id of a server-to-client request (see Fixed).
 
 ### Changed
+- **Breaking**: browsers are refused by default. A server built with
+  `initMCPServerState` answers every request that carries an `Origin`
+  header with `403` (`OriginRejectAll`); requests without `Origin`
+  (non-browser clients, e.g. most MCP clients and SDKs) are unaffected.
+  Before, no `Origin` was checked unless a validator was set.
+- **Breaking** for code written against the development branches of this
+  release (0.3.2.0 had neither field): `mcp_origin_validator :: Maybe (Text
+  -> Bool)` is replaced by `mcp_origin_policy :: OriginPolicy`
+  (`Nothing` becomes `OriginAllowAny`, `Just p` becomes `OriginAllow p`),
+  and `mcp_cache_ttl_ms` / `mcp_cache_scope` by `mcp_cache_policy`
+  (`mcp_cache_ttl_ms = t, mcp_cache_scope = s` becomes
+  `mcp_cache_policy = const (CachePolicy t s)`).
+- A legacy HTTP message whose `MCP-Protocol-Version` header names a revision
+  other than `2025-06-18` (what `initialize` negotiates) or `2025-03-26`
+  (tolerated, as the `2025-06-18` transport tells servers to assume it when
+  the header is absent) is answered with `400` and JSON-RPC error `-32600`
+  (`data.supported: ["2025-06-18"]`, `data.requested`), as `2025-06-18`
+  requires; so is a header repeated with different values. Without the
+  header nothing changes. A header that names `2026-07-28` makes the
+  request modern (a request without `_meta` is then `-32602`); a JSON-RPC
+  response POSTed with it is `400`.
+- Legacy `logging/setLevel` answers `{}` instead of `null` (clients built on
+  the TypeScript SDK dropped the `null` response and timed out), and the
+  transports send any legacy handler's `null` result as `{}`
+  (`legacyResultValue`).
+- `withToolHandlers` answers a `tools/list` with a `cursor` with `-32602`
+  (it never issues one) in both eras.
+- `withToolHandlers`: a modern request that misses required arguments gets a
+  tool result with `isError: true` naming them; legacy requests (and direct
+  `processMethod` calls without a request context) keep getting `-32602`.
+- The legacy transports attach `mcp_error_data` as the `data` of a
+  `ProcessRPCError`; it is only set by the new helpers, so existing handlers
+  send the same bytes as before.
+- **Breaking** (`MCP.Server.HTTP.Internal`): `MCPEventStream` has a new
+  constructor, `EventKeepAlive`; code that consumes a stream by pattern
+  matching must handle it (write an SSE comment).
+- `mcp` depends on `base64-bytestring` (`>=1.2 && <1.3`) to decode Base64
+  header values; it was already a transitive dependency through `jose`.
 - **Breaking**: the authentication scheme of the authenticated HTTP transport
   (`MCPAPI` / `mcpAPI`) is no longer hard-coded to JWT. `MCPAPI` now uses
   `Auth MCPAuth MCPHandlerUser`, where `MCPAuth :: [Type]` is a new open type
@@ -148,24 +289,30 @@
   is removed; it held the counter the ids of server-to-client requests came
   from, and has no use now that they are random (see Fixed). `mcp` now
   depends on `entropy`.
-- **Breaking, at run time only**: four records gained fields in this
-  release: `ProcessHandlers` (`fallbackHandler`), `MCPServerState`
-  (`mcp_origin_validator`, `mcp_request_context`) and `ServerCapabilities`
-  (`extensions`, from `mcp-types`). Code that builds one of them with record
-  syntax and leaves the new field out still compiles (GHC only warns, with
-  `-Wmissing-fields`); the field is then an error that is thrown when it is
-  read:
-  - `fallbackHandler`: `processMethod` reads it before it routes anything, so
-    **every** request fails, `initialize` and `ping` included (on stdio,
-    every request that passes the initialization gate).
-  - `mcp_origin_validator`: both HTTP transports read it first, so every
-    HTTP request fails; stdio does not read it.
-  - `extensions` of `ServerCapabilities`: read when the `initialize` result
-    is encoded, so every `initialize` fails, and a stdio client can never
-    initialize; other requests are unaffected.
-  - `mcp_request_context`: the transports set it before each handler and
-    put the previous value back afterwards without reading it, so nothing
-    fails unless the application reads the field outside a request.
+- **Breaking, at run time only**: records that gained fields in this
+  release still compile when code builds them with record syntax and
+  leaves a new field out (GHC only warns, with `-Wmissing-fields`); the
+  field is then an error that is thrown when it is read:
+  - `ProcessHandlers.fallbackHandler`: `processMethod` reads it before it
+    routes anything, so **every** request that reaches the handlers fails,
+    in both eras, `initialize` and `ping` included (on stdio, every request
+    that passes the initialization gate).
+  - `MCPServerState.mcp_origin_policy`: both HTTP transports read it first,
+    so every HTTP request fails; stdio does not read it.
+  - `MCPServerState.mcp_cache_policy`: read for `server/discover` and for
+    the results of the other cacheable modern requests (`tools/list`,
+    `prompts/list`, `resources/list`, `resources/templates/list`,
+    `resources/read`), which then fail.
+  - `MCPServerState.mcp_listen_max_lifetime_ms`: read when an HTTP
+    `subscriptions/listen` stream starts waiting, so every such stream
+    breaks right after its acknowledgement.
+  - `ServerCapabilities.extensions` (from `mcp-types`): read when the
+    capabilities are encoded, so every `initialize` and every
+    `server/discover` fails, and a stdio client can never initialize.
+  - `MCPServerState.mcp_request_context` and `mcp_error_data`: the
+    transports set them before each handler runs and never inspect the
+    value they found, so nothing fails unless the application reads them
+    outside a request.
 
   Build these values from `defaultProcessHandlers` (or `withToolHandlers`)
   and `initMCPServerState` with record updates, which give every new field
@@ -205,6 +352,52 @@
   `jsonrpc` is not `"2.0"` with `400` / `-32600` (requests already were).
 
 ### Migration
+- `MCPServerState` fields, all changes since 0.3.2.0: five new fields,
+  `mcp_origin_policy` (`OriginRejectAll`), `mcp_request_context`
+  (`Nothing`), `mcp_cache_policy` (`const defaultCachePolicy`),
+  `mcp_error_data` (`Nothing`) and `mcp_listen_max_lifetime_ms`
+  (`Just 1800000`); one removed field, `mcp_pending_responses_next`; and
+  `mcp_pending_responses` has a new type (see below).
+  `initMCPServerState` keeps its arguments and sets the new fields to the
+  values shown, and record updates keep compiling. Code that builds the
+  record with record syntax adds the five fields and drops
+  `mcp_pending_responses_next` (a left-out new field still compiles and
+  fails at run time, see Changed); positional construction passes four
+  more arguments.
+- Browsers: if browser pages must reach the server, choose an `Origin`
+  policy, e.g. pages on this machine or a known web application:
+
+  ```haskell
+  state = (initMCPServerState ...) { mcp_origin_policy = OriginAllow loopbackOrigin }
+  state = (initMCPServerState ...)
+    { mcp_origin_policy = OriginAllow (`elem` ["https://app.example.com"]) }
+  ```
+
+  To restore the previous behaviour (every `Origin` accepted), set
+  `mcp_origin_policy = OriginAllowAny`. That is defensible only when every
+  request must carry credentials a browser does not attach on its own (a
+  bearer token in `Authorization`, no cookies or other ambient
+  credentials), so that a page from another origin cannot make an
+  authenticated request.
+- Nothing is needed to serve modern clients: existing handlers are reached
+  by both eras. Things to check:
+  - handlers that answer a missing resource or prompt with a code of their
+    own: use `resourceNotFound`, or `-32602`, which both revisions accept;
+  - handlers that return `ProcessClientInput`: modern clients cannot answer
+    it (see above);
+  - `mcp_handler_init` does not run for modern clients: initialise the
+    handler state in `initMCPServerState`, and use `getCurrentUser` for
+    identity;
+  - set `mcp_cache_policy` when your tool, prompt and resource lists are
+    static (e.g. `const (CachePolicy 300000 CachePublic)`), with
+    `CachePublic` only for results that are the same for every user;
+  - advertising `listChanged` (or `resources.subscribe`) makes the server
+    accept `subscriptions/listen` streams, which never carry a notification
+    and hold a connection and a thread for up to
+    `mcp_listen_max_lifetime_ms`; advertise only what you honour.
+- `takeErrorData` takes the request's result (the data is returned only for
+  the error it was set for); `mcp_error_data` holds the code and message
+  with the data.
 - Applications serving `MCPAPI` must add exactly one instance. To keep the
   previous JWT behaviour (with `DataKinds` and `TypeFamilies` enabled):
 
@@ -228,17 +421,6 @@
   `handleMCPRequestCore`, or took the old route structure apart
   (`postHandler :<|> getHandler`), must use `mcpAPI`, `simpleHttpApp` or
   `MCP.Server.HTTP.Internal.mcpHTTPApplication` instead.
-- `MCPServerState` has a new field, `mcp_origin_validator`.
-  `initMCPServerState` keeps its arguments and sets it to `Nothing`; record
-  updates keep compiling. Code that builds `MCPServerState` with record
-  syntax must add `mcp_origin_validator = Nothing` (or a validator), and code
-  that applies the constructor positionally must pass one more argument. To
-  turn validation on:
-
-  ```haskell
-  state = (initMCPServerState ...)
-    { mcp_origin_validator = Just (`elem` ["https://app.example.com"]) }
-  ```
 - Clients that treated the `200` + `"ok"` reply to a notification as success
   must accept `202` (every Streamable HTTP client does).
 - With the `initialize` gate gone on HTTP, a request can reach a handler
@@ -265,17 +447,8 @@
   `fallbackHandler = Nothing`, or better, build the record as
   `defaultProcessHandlers { ... }` so that fields added later get their
   defaults too.
-- `MCPServerState` has a new field, `mcp_request_context`.
-  `initMCPServerState` keeps its arguments and sets it to `Nothing`; record
-  updates keep compiling. Code that builds `MCPServerState` with record
-  syntax adds `mcp_request_context = Nothing` (and `mcp_origin_validator`,
-  whose absence makes every HTTP request fail at run time); building from
-  `initMCPServerState` avoids both.
-- Code that builds `MCPServerState` with record syntax must drop
-  `mcp_pending_responses_next = ...`, and code that applies the constructor
-  positionally must pass one argument fewer; `initMCPServerState` is
-  unaffected. Clients must not assume that the ids of server-to-client
-  requests are small or sequential.
+- Clients must not assume that the ids of server-to-client requests are
+  small or sequential: they are random integers below `2^53`.
 
 ## 0.3.2.0
 

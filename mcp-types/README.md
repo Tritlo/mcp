@@ -6,8 +6,9 @@ Core type definitions and JSON-RPC protocol layer for the
 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/).
 
 This package contains only the pure protocol types with minimal dependencies,
-Implements MCP protocol version **2025-06-18**, making it suitable for
-building both clients and servers on any framework.
+making it suitable for building both clients and servers on any framework.
+It implements MCP protocol revision **2025-06-18** and the additions of the
+stateless revision **2026-07-28** listed below.
 For a ready-made Servant-based server, see the
 [`mcp`](https://hackage.haskell.org/package/mcp) package.
 
@@ -34,7 +35,8 @@ build-depends:
 
 | Operation | Description |
 |-----------|-------------|
-| `initialize` | Start session and negotiate capabilities |
+| `initialize` | Start session and negotiate capabilities (`2025-06-18`) |
+| `server/discover` | Result type `DiscoverResult` (`2026-07-28`) |
 | `ping` | Health check |
 | `resources/list` | List available resources |
 | `resources/templates/list` | List resource templates |
@@ -56,6 +58,25 @@ map (MCP revision `2026-07-28`) keyed by extension identifier, e.g.
 `"io.modelcontextprotocol/tasks"`. `ClientCapabilities` decodes the
 capabilities of clients of revisions `2025-06-18`, `2025-11-25` and
 `2026-07-28`; members it does not model are ignored.
+
+For revision `2026-07-28` the package also has:
+
+- `DiscoverResult`, the answer to `server/discover` (`supportedVersions`,
+  `capabilities`, `instructions`, `resultType`, `ttlMs`, `cacheScope`,
+  `_meta`), and `CacheScope` (`"public"` / `"private"`);
+- version constants: `pROTOCOL_VERSION` (`2025-06-18`, unchanged),
+  `mODERN_PROTOCOL_VERSION` (`2026-07-28`), `sUPPORTED_MODERN_PROTOCOL_VERSIONS`
+  (`["2026-07-28"]`), `sUPPORTED_LEGACY_PROTOCOL_VERSIONS` (`["2025-06-18"]`,
+  what `initialize` negotiates) and `sUPPORTED_PROTOCOL_VERSIONS` (both, the
+  modern one first, as `server/discover` reports them);
+- error codes `hEADER_MISMATCH` (-32020), `mISSING_REQUIRED_CLIENT_CAPABILITY`
+  (-32021) and `uNSUPPORTED_PROTOCOL_VERSION` (-32022), and
+  `rESOURCE_NOT_FOUND` (-32002, the legacy code for a missing resource);
+- the reserved `_meta` keys (`mETA_PROTOCOL_VERSION`,
+  `mETA_CLIENT_CAPABILITIES`, `mETA_SERVER_INFO`, ...).
+
+Request and result types of `2026-07-28` beyond these (for example
+`InputRequiredResult` or `subscriptions/listen`) are not modelled yet.
 
 ## License
 

@@ -169,6 +169,58 @@ curl -s -X POST http://localhost:8080/mcp \
   -d '{"jsonrpc":"2.0","id":14,"method":"ping","params":{}}'
 ```
 
+## Test the stateless revision (2026-07-28)
+
+Steps 1–15 use the session-based revision `2025-06-18`. The same server also
+speaks `2026-07-28`: no `initialize`; every request carries the protocol
+version and the client capabilities in `params._meta`, and mirrors the
+version, the method and (for `tools/call`, `prompts/get`, `resources/read`)
+the name or URI in headers. Answers are single JSON objects.
+
+```bash
+META='"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}'
+
+# Discover versions, capabilities (with the com.example/greetings extension) and instructions
+curl -s -X POST http://localhost:8080/mcp \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: server/discover' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{'"$META"'}}'
+
+# Call a tool
+curl -s -X POST http://localhost:8080/mcp \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: echo' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"message":"hi"},'"$META"'}}'
+
+# The extension method, for a client that declares the extension
+curl -s -X POST http://localhost:8080/mcp \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: greetings/hello' \
+  -d '{"jsonrpc":"2.0","id":3,"method":"greetings/hello","params":{"name":"Ada","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"com.example/greetings":{}}}}}}'
+```
+
+A missing or mismatched header is answered with `400` and JSON-RPC error
+`-32020`, an unknown method with `404` and `-32601`.
+
+## Run the conformance suite
+
+```bash
+PORT=8080 cabal run mcp-example -- --simple-http --conformance
+npx @modelcontextprotocol/conformance@alpha server --url http://localhost:8080/mcp --spec-version 2026-07-28 --suite all
+```
+
+`--conformance` adds the tools, resources and prompts the suite calls by name.
+Scenarios for features the library does not have yet (multi round-trip
+requests, progress notifications, JSON Schema 2020-12
+keywords in tool schemas) fail.
+
 ## Available Features
 
 | Feature              | Methods                                      |
@@ -178,7 +230,7 @@ curl -s -X POST http://localhost:8080/mcp \
 | Resource Templates   | `resources/templates/list`                   |
 | Prompts              | `prompts/list`, `prompts/get`               |
 | Completions          | `completion/complete`                        |
-| Logging              | `logging/setLevel`                           |
+| Logging              | `logging/setLevel` (legacy; answered with `{}`, no log notifications are sent) |
 | Lifecycle            | `initialize`, `notifications/initialized`    |
 | Health               | `ping`                                       |
 
