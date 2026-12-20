@@ -311,8 +311,9 @@ initMCPServerState init_state handler_init handler_finalize =
 processed.
 
 This reflects the @servant-auth@ result attached to the in-flight HTTP request
-(JWT transport) and is set per request before each handler runs.  It is the
-recommended way to derive identity inside a handler, unlike the one-shot
+(authenticated transport, t'MCP.Server.HTTP.MCPAPI') and is set per request
+before each handler runs.  It is the recommended way to derive identity
+inside a handler, unlike the one-shot
 'mcp_handler_init' hook, which only fires on the first @initialize@ call to
 the server-process-wide singleton state and is unsafe for multi-tenant
 deployments.
@@ -335,9 +336,34 @@ Users must provide a type instance before using the MCP server, e.g.
 -}
 type family MCPHandlerUser
 
-{- | Type family for the list of auth schemes used by the MCP HTTP transport.
-Users must provide a type instance before using the MCP server, e.g.
-@type instance MCPAuth = '[JWT]@.
+{- | Type family for the list of @servant-auth@ schemes accepted by the
+authenticated HTTP transport, t'MCP.Server.HTTP.MCPAPI'.
+
+Applications that serve t'MCP.Server.HTTP.MCPAPI' must provide exactly one type
+instance, otherwise @serveWithContext@ fails with a missing @AreAuths MCPAuth ...@
+instance.  To authenticate with JWT bearer tokens, as earlier versions of this
+library did unconditionally (needs @DataKinds@ and @TypeFamilies@):
+
+@
+import Servant.Auth.Server (JWT)
+
+type instance MCPAuth = '[JWT]
+@
+
+Whatever this instance lists, @servant-auth-server@'s @Auth@ combinator
+always requires a @CookieSettings@ and a @JWTSettings@ in the Servant context
+and a @ToJWT@ instance for 'MCPHandlerUser': it uses them to attach a signed
+session cookie to authenticated responses.  For @'[JWT]@ the user type also
+needs @FromJWT@.
+
+Any other scheme with a @servant-auth-server@ @IsAuth@ instance can be listed
+instead, e.g. a custom opaque-token scheme.  It adds the entries of its
+@AuthArgs@ to the context; the two settings and the @ToJWT@ instance are
+still required.  Without a JWT scheme the instance can be a dummy such as
+@encodeJWT _ = emptyClaimsSet@ (@Crypto.JWT@ from @jose@), and the @JWTSettings@ can
+use a freshly generated key.  The stdio transport and
+'MCP.Server.HTTP.simpleHttpApp' do not use this type family and need no
+instance.
 -}
 type family MCPAuth :: [Type]
 
@@ -353,7 +379,7 @@ data MCPServerState = MCPServerState
     -- ^ Current handler state for this session
     , mcp_current_user :: Maybe MCPHandlerUser
     -- ^ Authenticated user for the request currently being processed.  Set
-    -- per request by the HTTP JWT transport before each handler runs and
+    -- per request by the authenticated HTTP transport before each handler runs and
     -- cleared afterward; always 'Nothing' under stdio and 'simpleHttpApp'.
     -- Prefer reading this via 'getCurrentUser' rather than touching the
     -- field directly.

@@ -11,9 +11,9 @@ Maintainer:  <matti@dpella.io>, <lobo@dpella.io>
 Stdio transport for the MCP server.
 
 Reads JSON-RPC messages line-by-line from an input handle and writes
-responses to an output handle. This transport does not use JWT
-authentication; it is assumed that the process boundary provides
-authentication.
+responses to an output handle. This transport performs no authentication
+(it does not use 'MCPAuth' or @servant-auth@); it is assumed that the
+process boundary provides authentication.
 -}
 module MCP.Server.Stdio (
     serveStdio,
@@ -36,8 +36,9 @@ Reads JSON-RPC messages line-by-line from the input handle,
 processes them through the standard MCP message handler, and writes
 JSON-RPC responses line-by-line to the output handle.
 
-Stdio transport does not use JWT authentication; it is assumed that
-the process boundary provides authentication.
+Stdio transport performs no authentication (no 'MCPAuth' \/
+@servant-auth@); it is assumed that the process boundary provides
+authentication.
 
 The server runs until EOF is reached on the input handle.
 

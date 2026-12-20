@@ -9,7 +9,7 @@ This module re-exports everything from the transport-specific modules
 for backwards compatibility.  For finer-grained imports use:
 
 * "MCP.Server.Common"     — types, state, request routing, tool helpers
-* "MCP.Server.HTTP"       — HTTP transports (JWT-authenticated and unauthenticated)
+* "MCP.Server.HTTP"       — HTTP transports (authenticated via 'MCPAuth', and unauthenticated)
 * "MCP.Server.Stdio"      — stdio transport
 -}
 module MCP.Server (

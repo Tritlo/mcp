@@ -11,9 +11,10 @@ Maintainer:  <matti@dpella.io>, <lobo@dpella.io>
 Shared internals for HTTP-based MCP transports.
 
 This module contains the SSE framing types and the core request handler
-used by both 'MCP.Server.HTTP' (JWT) and 'MCP.Server.SimpleHTTP' (Bearer
-token).  Transport modules handle authentication and then delegate to
-'handleMCPRequestCore'.
+used by both HTTP transports in "MCP.Server.HTTP": the authenticated
+transport t'MCP.Server.HTTP.MCPAPI', whose scheme is chosen by 'MCPAuth',
+and the unauthenticated 'MCP.Server.HTTP.simpleHttpApp'.  The transports handle
+authentication and then delegate to 'handleMCPRequestCore'.
 -}
 module MCP.Server.HTTP.Internal (
     -- * SSE framing
@@ -67,13 +68,13 @@ instance MimeRender JSONRPCEvent JSONRPCMessage where
 
 {- | Transport-agnostic HTTP request handler.
 
-Both 'MCP.Server.HTTP.handleMCPRequest' and
-'MCP.Server.SimpleHTTP.handleSimpleHTTPRequest' delegate here after
-performing their own authentication checks.
+Both HTTP transports in "MCP.Server.HTTP" delegate here: the authenticated
+'MCP.Server.HTTP.handleMCPRequest' after checking the @servant-auth@ result,
+and the request handler behind 'MCP.Server.HTTP.simpleHttpApp' directly.
 
 When @mb_user@ is @'Just' user@, the server calls @mcp_handler_init user@
-on the first @initialize@ request (JWT\/HTTP transport).  When @'Nothing'@,
-the init hook is skipped (SimpleHTTP \/ Stdio convention).
+on the first @initialize@ request (authenticated transport).  When
+@'Nothing'@, the init hook is skipped (@simpleHttpApp@ \/ stdio convention).
 -}
 handleMCPRequestCore ::
     MVar MCPServerState ->

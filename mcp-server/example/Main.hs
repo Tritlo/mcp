@@ -49,8 +49,9 @@ This single-file example covers every major capability of the library:
 
 1. Define your user type (@ExampleUser@) and per-session state (@ExampleState@).
 2. Wire them into the library via type family instances:
-   @type instance MCPHandlerState = ExampleState@ and
-   @type instance MCPHandlerUser = ExampleUser@.
+   @type instance MCPHandlerState = ExampleState@,
+   @type instance MCPHandlerUser = ExampleUser@ and, for the authenticated
+   HTTP transport, @type instance MCPAuth = '[AuthServer.JWT]@.
 3. Build a 'ProcessHandlers' record — start from 'defaultProcessHandlers' and
    override the capabilities you need.  Use 'withToolHandlers' for a convenient
    tool-registration API.
@@ -111,10 +112,12 @@ newtype ExampleState = ExampleState
 -- | Wire the type families so the library knows our concrete types.
 --
 -- Every application using @mcp@ must provide exactly one instance for each.
--- @MCPHandlerState@ is the state available in handlers, and @MCPHandlerUser@
--- is the user type decoded from JWT tokens.
+-- @MCPHandlerState@ is the state available in handlers, @MCPHandlerUser@
+-- is the user type decoded from JWT tokens, and @MCPAuth@ is the list of
+-- @servant-auth@ schemes the authenticated HTTP transport ('MCPAPI') accepts.
 type instance MCPHandlerState = ExampleState
 type instance MCPHandlerUser = ExampleUser
+type instance MCPAuth = '[AuthServer.JWT]
 
 -- ---------------------------------------------------------------------------
 -- Tools

@@ -12,9 +12,11 @@ Servant-based HTTP transports for the MCP server.
 This module provides two HTTP transports:
 
 * 'MCPAPI' / 'mcpAPI' — an authenticated transport using @servant-auth@.
-  The auth scheme is configurable via the 'MCPAuth' type family.
-  Use this when your server is exposed to the network and you need
-  per-request identity.
+  The auth scheme is configurable via the 'MCPAuth' type family, for which
+  the application must provide an instance, e.g.
+  @type instance MCPAuth = '[JWT]@ (with 'Servant.Auth.Server.JWT' from
+  "Servant.Auth.Server") for JWT bearer tokens.  Use this when your server
+  is exposed to the network and you need per-request identity.
 
 * 'SimpleHTTPAPI' / 'simpleHttpApp' — an unauthenticated transport that
   accepts all requests unconditionally.  This should only be used on
@@ -27,7 +29,7 @@ Both transports accept JSON-RPC requests via POST and return responses as
 SSE streams at the @\/mcp@ endpoint.
 -}
 module MCP.Server.HTTP (
-    -- * JWT-authenticated API
+    -- * Authenticated API
     MCPAPI,
     mcpAPI,
     handleMCPRequest,
@@ -49,19 +51,24 @@ import Servant.Auth.Server qualified as AuthServer
 import Servant.Types.SourceT
 
 -- ---------------------------------------------------------------------------
--- JWT-authenticated API
+-- Authenticated API
 -- ---------------------------------------------------------------------------
 
 {- | Servant API type for the authenticated MCP endpoint.
 
 Accepts JSON-RPC requests with authentication via servant-auth.
-The auth scheme is determined by the 'MCPAuth' type family.
+The auth scheme is determined by the 'MCPAuth' type family, which the
+application must instantiate (e.g. @type instance MCPAuth = '[JWT]@).
+Serve it with @serveWithContext@ and a context that always holds
+@CookieSettings@ and @JWTSettings@ (servant-auth-server's @Auth@ combinator
+requires both, and a @ToJWT@ instance for the user type, whatever the
+scheme), plus whatever else the chosen schemes' @AuthArgs@ name.
 All MCP methods are multiplexed through this single endpoint.
 -}
 type MCPAPI =
     "mcp"
         :> Auth MCPAuth MCPHandlerUser
-        -- \^ JWT authentication using servant-auth
+        -- \^ Authentication via servant-auth, scheme chosen by 'MCPAuth'
         :> ReqBody '[JSON] JSONRPCMessage
         -- \^ JSON-RPC request
         :> StreamPost JSONRPCFrame JSONRPCEvent (SourceIO JSONRPCMessage)
@@ -89,7 +96,7 @@ handleMCPEvents auth_result = do
 
 {- | Handle incoming MCP JSON-RPC requests.
 
-Validates JWT authentication, then delegates to the shared
+Checks the @servant-auth@ result, then delegates to the shared
 'handleMCPRequestCore' from "MCP.Server.HTTP.Internal".
 -}
 handleMCPRequest ::

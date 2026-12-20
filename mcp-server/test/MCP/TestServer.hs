@@ -56,6 +56,9 @@ type instance MCPHandlerState = TestStateHandler
 
 type instance MCPHandlerUser = TestUser
 
+-- | The HTTP transport under test authenticates with JWT bearer tokens.
+type instance MCPAuth = '[AuthServer.JWT]
+
 -- ** MCP Handler State
 
 -- | A simple state handler for MCP tests

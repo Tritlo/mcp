@@ -25,13 +25,14 @@ description:
   protocol version 2025-06-18 with full compatibility for resources, tools,
   prompts, completions, elicitation, and all standard MCP message types.
   .
-  Three transports are provided: HTTP with JWT authentication via
-  @servant-auth-server@, a simple unauthenticated HTTP transport for local
-  development or use behind a reverse proxy, and a stdio transport for
-  subprocess-based integrations.  All HTTP transports use streaming SSE
-  responses at the @/mcp@ endpoint. An extensible handler framework
-  (@ProcessHandlers@, @ToolHandler@) allows implementing custom MCP servers
-  with minimal boilerplate.
+  Three transports are provided: HTTP with authentication via
+  @servant-auth-server@ (the scheme, e.g. JWT, is chosen by the application
+  through the @MCPAuth@ type family), a simple unauthenticated HTTP
+  transport for local development or use behind a reverse proxy, and a
+  stdio transport for subprocess-based integrations.  All HTTP transports
+  use streaming SSE responses at the @/mcp@ endpoint. An extensible handler
+  framework (@ProcessHandlers@, @ToolHandler@) allows implementing custom
+  MCP servers with minimal boilerplate.
 
 homepage: https://github.com/DPella/mcp
 bug-reports: https://github.com/DPella/mcp/issues
