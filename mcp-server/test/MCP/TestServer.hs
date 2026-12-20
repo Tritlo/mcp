@@ -56,6 +56,9 @@ type instance MCPHandlerState = TestStateHandler
 
 type instance MCPHandlerUser = TestUser
 
+-- | The HTTP transport under test authenticates with JWT bearer tokens.
+type instance MCPAuth = '[AuthServer.JWT]
+
 -- ** MCP Handler State
 
 -- | A simple state handler for MCP tests
@@ -480,6 +483,7 @@ createTestServerState = do
                 , tools = Just (ToolsCapability{listChanged = Just True})
                 , completions = Just CompletionsCapability
                 , experimental = Nothing
+                , extensions = Nothing
                 }
     newMVar
         MCPServerState
@@ -489,13 +493,17 @@ createTestServerState = do
             , mcp_handler_init = mb_handler_init
             , mcp_handler_finalize = mb_handler_finalize
             , mcp_client_capabilities = Nothing
+            , mcp_request_context = Nothing
             , mcp_log_level = Just Info -- Set to Debug if you want to see json requests
             , mcp_pending_responses = mempty
-            , mcp_pending_responses_next = 1
             , mcp_server_capabilities = server_caps
             , mcp_implementation = impl
             , mcp_instructions = Nothing
             , mcp_process_handlers = processHandlers
+            , mcp_origin_policy = OriginRejectAll
+            , mcp_cache_policy = const defaultCachePolicy
+            , mcp_error_data = Nothing
+            , mcp_listen_max_lifetime_ms = Just 1800000
             }
 
 -- ** Application Setup

@@ -87,10 +87,12 @@ module MCP.Types (
     -- * Result Types
     Result (..),
     Metadata (..),
+    CacheScope (..),
 ) where
 
 import Control.Applicative (Alternative ((<|>)))
 import Data.Aeson hiding (Error, Result)
+import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.TH
 import Data.Map (Map)
 import Data.Text (Text)
@@ -1014,6 +1016,21 @@ instance FromJSON ElicitationCapability where
 
 Known capabilities are defined here, in this schema, but this is not a closed set:
 any client can define its own, additional capabilities.
+
+Decoding is tolerant, so that the capabilities of clients speaking any of the
+revisions @2025-06-18@, @2025-11-25@ and @2026-07-28@ decode:
+
+* Members this type does not model (for example @tasks@ from @2025-11-25@)
+  are ignored.
+* The contents of @sampling@ (@context@, @tools@) and @elicitation@
+  (@form@, @url@), which the newer revisions added, are accepted and
+  ignored: t'SamplingCapability' and t'ElicitationCapability' only record
+  that the capability is present.  Code that needs those members reads the
+  raw JSON the server keeps next to the decoded value (see
+  @RequestContext@ in module @MCP.Server.Common@ of the @mcp@ package).
+* An @extensions@ member that is not a JSON object (an array, a string, a
+  number, a boolean or @null@) decodes as 'Nothing', as it did when the
+  member was unknown to this type.  Encoding is unaffected.
 -}
 data ClientCapabilities = ClientCapabilities
     { roots :: Maybe RootsCapability
@@ -1024,10 +1041,39 @@ data ClientCapabilities = ClientCapabilities
     -- ^ Present if the client supports elicitation from the server.
     , experimental :: Maybe ExperimentalCapability
     -- ^ Experimental, non-standard capabilities that the client supports.
+    , extensions :: Maybe (Map Text Value)
+    {- ^ MCP extensions the client supports (revision @2026-07-28@ and
+    later), keyed by extension identifier, e.g.
+    @\"io.modelcontextprotocol\/tasks\"@.  Each value holds the
+    extension's settings; an empty object means support without settings.
+    The schema types each value as a JSON object; this field accepts any
+    JSON value, so that a client sending something else still decodes.
+    An @extensions@ member that is not an object decodes as 'Nothing'.
+    Omitted from the JSON when 'Nothing'.
+    -}
     }
     deriving stock (Show, Eq, Generic)
 
-$(deriveJSON mcpParseOpts ''ClientCapabilities)
+$(deriveToJSON mcpParseOpts ''ClientCapabilities)
+
+instance FromJSON ClientCapabilities where
+    parseJSON = $(mkParseJSON mcpParseOpts ''ClientCapabilities) . dropNonObjectExtensions
+
+{- | Remove an @extensions@ member that is not a JSON object, so that the
+capabilities decode as they did before the field existed, when any
+@extensions@ member was an ignored unknown key.
+-}
+dropNonObjectExtensions :: Value -> Value
+dropNonObjectExtensions = \case
+    Object o
+        | Just ext <- KM.lookup "extensions" o
+        , not (isObject ext) ->
+            Object (KM.delete "extensions" o)
+    v -> v
+  where
+    isObject = \case
+        Object _ -> True
+        _ -> False
 
 {- | Capabilities that a server may support.
 
@@ -1047,10 +1093,28 @@ data ServerCapabilities = ServerCapabilities
     -- ^ Present if the server supports argument autocompletion suggestions.
     , experimental :: Maybe ExperimentalCapability
     -- ^ Experimental, non-standard capabilities that the server supports.
+    , extensions :: Maybe (Map Text Value)
+    {- ^ MCP extensions the server supports (revision @2026-07-28@ and
+    later), keyed by extension identifier, e.g.
+    @\"io.modelcontextprotocol\/tasks\"@ or
+    @\"io.modelcontextprotocol\/skills\"@.  Each value holds the
+    extension's settings (e.g. @{\"directoryRead\": true}@); an empty
+    object means support without settings.  The schema types each value as
+    a JSON object; the field accepts any JSON value, but applications
+    should supply objects (e.g. @object []@), as clients may reject
+    anything else.  Omitted from the JSON when 'Nothing', so a server that
+    does not set it advertises exactly what it did before this field
+    existed.  When decoding (a client reading a server's @initialize@
+    result), an @extensions@ member that is not an object decodes as
+    'Nothing'.
+    -}
     }
     deriving stock (Show, Eq, Generic)
 
-$(deriveJSON mcpParseOpts ''ServerCapabilities)
+$(deriveToJSON mcpParseOpts ''ServerCapabilities)
+
+instance FromJSON ServerCapabilities where
+    parseJSON = $(mkParseJSON mcpParseOpts ''ServerCapabilities) . dropNonObjectExtensions
 
 {- | Base interface for metadata with name (identifier) and title (display name) properties.
 
@@ -1128,3 +1192,31 @@ data Result where
     deriving stock (Show, Eq, Generic)
 
 $(deriveJSON mcpParseOpts ''Result)
+
+{- | Who may cache a result that carries caching hints (revision
+@2026-07-28@, the @cacheScope@ member of a cacheable result), analogous to
+HTTP @Cache-Control: public@ and @private@.
+
+Encoded as @\"public\"@ and @\"private\"@.
+-}
+data CacheScope
+    = {- | The result holds no user-specific data: any client, shared gateway
+      or caching proxy may store it and serve it to any user.
+      -}
+      CachePublic
+    | {- | The result may be reused only within the same authorization context
+      (e.g. the same access token); caches must not be shared across
+      authorization contexts.
+      -}
+      CachePrivate
+    deriving stock (Show, Eq, Ord, Enum, Bounded, Generic)
+
+instance ToJSON CacheScope where
+    toJSON CachePublic = "public"
+    toJSON CachePrivate = "private"
+
+instance FromJSON CacheScope where
+    parseJSON = withText "CacheScope" $ \case
+        "public" -> pure CachePublic
+        "private" -> pure CachePrivate
+        other -> fail $ "Unknown cache scope: " <> show other

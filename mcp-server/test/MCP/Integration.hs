@@ -98,7 +98,7 @@ serverLifecycleSpec = describe "Server Lifecycle" $ do
             -- after successful initialization, the client sends notification to
             -- indicate readiness
             let notify_request = toJSON createInitializedNotification
-            mcpPostRequestOk headers notify_request
+            mcpPostAccepted headers notify_request
 
 -- | Test JWT authentication scenarios
 authenticationSpec :: SpecWith (AuthServer.JWTSettings, Application)
@@ -245,17 +245,30 @@ endpointsSpec = describe "Endpoint Health Check" $ do
 -- | Test error handling scenarios
 errorHandlingSpec :: SpecWith (AuthServer.JWTSettings, Application)
 errorHandlingSpec = describe "Error Handling" $ do
-    it "handles malformed JSON requests" $ do
+    it "answers malformed JSON from an unauthenticated client with 401" $ do
         let headers = [("Content-Type", "application/json")]
-        mcpPostRequestExpects headers "invalid json" 400
+        mcpPostRequestExpects headers "invalid json" 401
+
+    it "answers a wrong content type from an unauthenticated client with 401" $
+        post "/mcp" "some text" `shouldRespondWith` 401
+
+    it "answers an empty body from an unauthenticated client with 401" $ do
+        let headers = [("Content-Type", "application/json")]
+        mcpPostRequestExpects headers "" 401
+
+    it "handles malformed JSON requests" $
+        withAuthenticatedRequest $ \headers ->
+            mcpPostRequestExpects headers "invalid json" 400
 
     it "handles requests with wrong content type" $
-        post "/mcp" "some text" `shouldRespondWith` 415
+        withAuthenticatedRequest $ \headers -> do
+            let text_headers =
+                    ("Content-Type", "text/plain") : filter ((/= "Content-Type") . fst) headers
+            postWith "/mcp" text_headers "some text" `shouldRespondWith` 415
 
-    it "handles empty requests" $ do
-        let headers = [("Content-Type", "application/json")]
-        -- should auth fail first (401)?
-        mcpPostRequestExpects headers "" 400
+    it "handles empty requests" $
+        withAuthenticatedRequest $ \headers ->
+            mcpPostRequestExpects headers "" 400
 
     it "handles large requests appropriately" $ do
         withAuthenticatedRequest $ \headers -> do
@@ -265,50 +278,52 @@ errorHandlingSpec = describe "Error Handling" $ do
                         createJSONRPCRequest Nothing (1 :: Int) "ping" large_value
             mcpPostRequestOk headers large_json
 
--- | Test that methods are rejected before initialization
+{- | The HTTP transports have no sessions, so methods are processed without a
+prior @initialize@ (the stdio transport still enforces it, see
+"MCP.StdioIntegration")
+-}
 preInitializationSpec :: SpecWith (AuthServer.JWTSettings, Application)
-preInitializationSpec = describe "Pre-Initialization Enforcement" $ do
-    it "rejects tools/list before initialization" $
+preInitializationSpec = describe "No Initialization Gate on HTTP" $ do
+    it "processes tools/list without initialization" $
         withAuthenticatedRequest $ \headers -> do
             let req = toJSON $ createListToolsRequest 1
             resp <- mcpPostRequest headers req
-            withValidJSONRPCErrorResponse resp 1 $ \err_info ->
-                code err_info `shouldBe` sERVER_NOT_INITIALIZED
+            withValidJSONRPCResponse resp 1 $ \(ListToolsResult{tools = ls_tools}) ->
+                length ls_tools `shouldBe` length availableTools
 
-    it "rejects tools/call before initialization" $
+    it "processes tools/call without initialization" $
         withAuthenticatedRequest $ \headers -> do
             let req = toJSON $ createCallToolRequest 1 "addition-tool" [("arg1", toJSON (1 :: Int)), ("arg2", toJSON (2 :: Int))]
             resp <- mcpPostRequest headers req
-            withValidJSONRPCErrorResponse resp 1 $ \err_info ->
-                code err_info `shouldBe` sERVER_NOT_INITIALIZED
+            withValidJSONRPCResponse resp 1 $ validateToolCallResponse (toJSON (3 :: Int))
 
-    it "rejects resources/list before initialization" $
+    it "processes resources/list without initialization" $
         withAuthenticatedRequest $ \headers -> do
             let req = toJSON $ createListResourcesRequest 1
             resp <- mcpPostRequest headers req
-            withValidJSONRPCErrorResponse resp 1 $ \err_info ->
-                code err_info `shouldBe` sERVER_NOT_INITIALIZED
+            withValidJSONRPCResponse resp 1 $ \(ListResourcesResult{resources = ls_resources}) ->
+                length ls_resources `shouldBe` length availableResources
 
-    it "rejects prompts/list before initialization" $
+    it "processes prompts/list without initialization" $
         withAuthenticatedRequest $ \headers -> do
             let req = toJSON $ createPromptListRequest 1
             resp <- mcpPostRequest headers req
-            withValidJSONRPCErrorResponse resp 1 $ \err_info ->
-                code err_info `shouldBe` sERVER_NOT_INITIALIZED
+            withValidJSONRPCResponse resp 1 $ \(ListPromptsResult{prompts = ls_prompts}) ->
+                length ls_prompts `shouldBe` length availablePrompts
 
-    it "rejects resources/templates/list before initialization" $
+    it "processes resources/templates/list without initialization" $
         withAuthenticatedRequest $ \headers -> do
             let req = toJSON $ createListResourceTemplatesRequest 1
             resp <- mcpPostRequest headers req
-            withValidJSONRPCErrorResponse resp 1 $ \err_info ->
-                code err_info `shouldBe` sERVER_NOT_INITIALIZED
+            withValidJSONRPCResponse resp 1 $ \(ListResourceTemplatesResult{resourceTemplates = templates}) ->
+                length templates `shouldBe` length availableResourceTemplates
 
-    it "rejects completion/complete before initialization" $
+    it "processes completion/complete without initialization" $
         withAuthenticatedRequest $ \headers -> do
             let req = toJSON $ createCompleteRequest 1 "code-review" "code" ""
             resp <- mcpPostRequest headers req
-            withValidJSONRPCErrorResponse resp 1 $ \err_info ->
-                code err_info `shouldBe` sERVER_NOT_INITIALIZED
+            withValidJSONRPCResponse resp 1 $ \(CompleteResult{completion = CompletionResult{values = vals}}) ->
+                vals `shouldBe` completionValues
 
     it "allows ping before initialization" $
         withAuthenticatedRequest $ \headers -> do
@@ -343,12 +358,12 @@ protocolMethodsSpec = describe "Protocol Methods" $ do
             withValidJSONRPCErrorResponse resp 2 $ \err_info ->
                 code err_info `shouldBe` mETHOD_NOT_FOUND
 
-    it "handles GET /mcp with valid authentication" $
+    it "answers GET /mcp with valid authentication with 405" $
         withAuthenticatedRequest $ \headers -> do
             let get_headers = filter (\(h, _) -> h /= "Content-Type") headers
             let auth_header = filter (\(h, _) -> h == "Authorization") get_headers
             resp <- getWithHeaders "/mcp" auth_header
-            liftIO $ HTTP.statusCode (simpleStatus resp) `shouldBe` 200
+            liftIO $ HTTP.statusCode (simpleStatus resp) `shouldBe` 405
 
 -- | Test tool call error scenarios
 toolErrorSpec :: SpecWith (AuthServer.JWTSettings, Application)

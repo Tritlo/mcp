@@ -1,6 +1,6 @@
 cabal-version: 2.2
 name: mcp-types
-version: 0.1.1.0
+version: 0.2.0.0
 license: MPL-2.0
 license-file: LICENSE
 copyright: (c) 2025 DPella AB
@@ -19,6 +19,10 @@ description:
   This library provides the core type definitions and JSON-RPC protocol layer
   for the Model Context Protocol (MCP). MCP is a protocol that enables seamless
   communication between AI models and external tools, resources, and services.
+  .
+  It covers the session-based revision 2025-06-18 and the additions of the
+  stateless revision 2026-07-28 (discover result, caching hints, extensions,
+  error codes and reserved metadata keys).
   .
   This package contains only the pure protocol types with minimal dependencies,
   making it suitable for building both clients and servers on any framework.

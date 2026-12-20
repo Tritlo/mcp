@@ -1,5 +1,17 @@
 # Changelog
 
+## mcp 0.4.0.0, mcp-types 0.2.0.0 — two protocol revisions
+
+### Changed
+- The server serves MCP revision `2026-07-28` (stateless: every request
+  carries its protocol version and client capabilities in `_meta`) next to
+  `2025-06-18` on the same endpoint and handlers. Authentication is a
+  configurable `servant-auth` scheme (`MCPAuth`), the HTTP transports share
+  one request core, and handlers get a per-request context, a catch-all
+  method handler and an `extensions` map on capabilities. See
+  `mcp-server/CHANGELOG.md` and `mcp-types/CHANGELOG.md` for details and
+  migration notes.
+
 ## 0.3.0.1 — Package Split
 
 ### Changed

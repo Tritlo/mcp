@@ -19,7 +19,8 @@ module MCP.StdioIntegration where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Exception (bracket)
-import Data.Aeson (FromJSON, toJSON)
+import Control.Monad (forM_)
+import Data.Aeson (FromJSON, toJSON, (.=))
 import Data.Aeson qualified as Aeson
 import Data.ByteString.Char8 qualified as BS
 import Data.ByteString.Lazy qualified as BSL
@@ -28,7 +29,13 @@ import Data.Text (Text)
 import MCP.Protocol
 import MCP.Server (
     MCPServerState (..),
+    OriginPolicy (..),
+    defaultCachePolicy,
+    ProcessHandlers (..),
+    ProcessResult (..),
+    clientInputErrorInfo,
     serveStdio,
+    toolTextResult,
  )
 import MCP.TestServer (
     availableResourceTemplates,
@@ -58,6 +65,7 @@ stdioIntegrationSpec = describe "Stdio Transport" $ do
     completionStdioSpec
     loggingSpec
     errorSpec
+    clientInputSpec
 
 -- ** Test Helpers
 
@@ -71,9 +79,9 @@ createStdioServerState =
         , mcp_handler_init = Nothing -- No user in stdio mode
         , mcp_handler_finalize = mb_handler_finalize
         , mcp_client_capabilities = Nothing
+        , mcp_request_context = Nothing
         , mcp_log_level = Nothing
         , mcp_pending_responses = mempty
-        , mcp_pending_responses_next = 1
         , mcp_server_capabilities =
             ServerCapabilities
                 { logging = Just LoggingCapability
@@ -82,10 +90,15 @@ createStdioServerState =
                 , tools = Just (ToolsCapability{listChanged = Just True})
                 , completions = Just CompletionsCapability
                 , experimental = Nothing
+                , extensions = Nothing
                 }
         , mcp_implementation = Implementation "test-server-stdio" "1.0.0" Nothing
         , mcp_instructions = Nothing
         , mcp_process_handlers = processHandlers
+        , mcp_origin_policy = OriginRejectAll
+        , mcp_cache_policy = const defaultCachePolicy
+        , mcp_error_data = Nothing
+        , mcp_listen_max_lifetime_ms = Just 1800000
         }
 
 {- | Bracket that creates pipes, starts the stdio server in a background
@@ -94,7 +107,14 @@ thread, and yields the client-side handles for reading/writing.
 withStdioServer ::
     ((Handle, Handle) -> IO a) ->
     IO a
-withStdioServer f = do
+withStdioServer = withStdioServerState createStdioServerState
+
+-- | 'withStdioServer' with a given initial server state.
+withStdioServerState ::
+    MCPServerState ->
+    ((Handle, Handle) -> IO a) ->
+    IO a
+withStdioServerState initial_state f = do
     -- Pipe for server reading (client writes here)
     (client_to_server_read, client_to_server_write) <- createPipe
     -- Pipe for server writing (client reads here)
@@ -105,7 +125,7 @@ withStdioServer f = do
 
     bracket
         ( do
-            tid <- forkIO $ serveStdio client_to_server_read server_to_client_write createStdioServerState
+            tid <- forkIO $ serveStdio client_to_server_read server_to_client_write initial_state
             -- Small delay to let the server start its loop
             threadDelay 10000
             return tid
@@ -174,6 +194,31 @@ initializationSpec = describe "Initialization" $ do
 
             -- Send initialized notification (no response expected)
             sendMsg h_write (toJSON createInitializedNotification)
+
+    it "initializes a client whose extensions capability is not an object" $
+        withStdioServer $ \(h_read, h_write) -> do
+            let init_req =
+                    Aeson.object
+                        [ "jsonrpc" .= ("2.0" :: Text)
+                        , "id" .= (1 :: Int)
+                        , "method" .= ("initialize" :: Text)
+                        , "params"
+                            .= Aeson.object
+                                [ "protocolVersion" .= pROTOCOL_VERSION
+                                , "capabilities" .= Aeson.object ["extensions" .= ([] :: [Int])]
+                                , "clientInfo" .= Aeson.object ["name" .= c, "version" .= c]
+                                ]
+                        ]
+                c = "c" :: Text
+            sendMsg h_write init_req
+            (req_id, InitializeResult{}) <- recvTypedResponse h_read
+            req_id `shouldBe` toRequestId (1 :: Int)
+            sendMsg h_write (toJSON createInitializedNotification)
+            -- The client is initialized: a request behind the gate (ping is
+            -- not) is served, not answered with -32002.
+            sendMsg h_write (toJSON $ createListToolsRequest 2)
+            JSONRPCResponse _ list_id _ <- recvResponse h_read
+            list_id `shouldBe` toRequestId (2 :: Int)
 
 pingSpec :: Spec
 pingSpec = describe "Ping" $ do
@@ -313,7 +358,7 @@ loggingSpec = describe "Logging" $ do
             sendMsg h_write (toJSON $ createSetLevelRequest 2 Debug)
             resp <- recvResponse h_read
             let JSONRPCResponse _ _ res_val = resp
-            res_val `shouldBe` Aeson.Null
+            res_val `shouldBe` Aeson.object []
 
 errorSpec :: Spec
 errorSpec = describe "Error Handling" $ do
@@ -348,3 +393,54 @@ errorSpec = describe "Error Handling" $ do
             -- Wait a bit for the server to process EOF
             threadDelay 50000
             return ()
+
+-- | Server-to-client requests ('ProcessClientInput') over stdio.
+clientInputSpec :: Spec
+clientInputSpec = describe "Client Input" $ do
+    let ask_state =
+            createStdioServerState
+                { mcp_process_handlers =
+                    processHandlers
+                        { callToolHandler = Just $ \_ ->
+                            pure $
+                                ProcessClientInput "elicitation/create" (Aeson.object []) $
+                                    \_ -> pure $ ProcessSuccess $ toolTextResult ["answered"]
+                        }
+                }
+    it "ends the request with -32603 carrying the client's error, as on HTTP" $
+        withStdioServerState ask_state $ \(h_read, h_write) -> do
+            initializeServer h_read h_write
+            sendMsg h_write (toJSON $ createCallToolRequest 5 "ask" [])
+            server_req <- BS.hGetLine h_read
+            JSONRPCRequest _ server_req_id mthd _ <-
+                either fail pure (Aeson.eitherDecodeStrict' server_req)
+            mthd `shouldBe` "elicitation/create"
+            let client_err = JSONRPCErrorInfo (-1) "User declined" Nothing
+            sendMsg h_write (JSONRPCError rPC_VERSION server_req_id client_err)
+            JSONRPCError _ rid err_info <- recvError h_read
+            rid `shouldBe` toRequestId (5 :: Int)
+            err_info `shouldBe` clientInputErrorInfo "elicitation/create" client_err
+            code err_info `shouldBe` iNTERNAL_ERROR
+
+    it "draws random ids below 2^53 for consecutive server-to-client requests" $
+        withStdioServerState ask_state $ \(h_read, h_write) -> do
+            initializeServer h_read h_write
+            ids <- mapM (askOnce h_read h_write) [6, 7, 8]
+            forM_ ids $ \i -> i `shouldSatisfy` (\x -> x >= 0 && x < 2 ^ (53 :: Int))
+            zipWith (-) (drop 1 ids) ids `shouldSatisfy` all (`notElem` [0, 1])
+            ids `shouldSatisfy` any (>= 2 ^ (32 :: Int))
+  where
+    -- Send a tools/call, answer its server-to-client request, return that
+    -- request's id.
+    askOnce h_read h_write n = do
+        sendMsg h_write (toJSON $ createCallToolRequest n "ask" [])
+        server_req <- BS.hGetLine h_read
+        JSONRPCRequest _ server_req_id _ _ <-
+            either fail pure (Aeson.eitherDecodeStrict' server_req)
+        sendMsg h_write (JSONRPCResponse rPC_VERSION server_req_id (Aeson.object []))
+        JSONRPCResponse _ rid _ <- recvResponse h_read
+        rid `shouldBe` toRequestId n
+        let RequestId raw_id = server_req_id
+        case Aeson.fromJSON raw_id of
+            Aeson.Success (i :: Integer) -> pure i
+            Aeson.Error e -> fail ("expected an integer server request id: " <> e)
