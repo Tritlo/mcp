@@ -430,6 +430,7 @@ exampleCapabilities =
         , tools = Just ToolsCapability{listChanged = Just True}
         , completions = Just CompletionsCapability
         , experimental = Nothing
+        , extensions = Nothing
         }
 
 -- ---------------------------------------------------------------------------

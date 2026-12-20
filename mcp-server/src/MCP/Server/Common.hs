@@ -41,6 +41,14 @@ module MCP.Server.Common (
     -- * Per-request authentication
     getCurrentUser,
 
+    -- * Per-request context
+    RequestContext (..),
+    ProtocolEra (..),
+    legacyRequestContext,
+    getRequestContext,
+    redactCredentialHeaders,
+    withRequestContext,
+
     -- * Type families
     MCPHandlerState,
     MCPHandlerUser,
@@ -67,10 +75,12 @@ import Data.Aeson qualified as Aeson
 import Data.Aeson.KeyMap qualified as KM
 import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ByteString qualified as BS
+import Data.CaseInsensitive qualified as CI
 import Data.IntMap (IntMap)
 import Data.IntMap qualified as IM
 import Data.Map (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -78,6 +88,7 @@ import Data.Text qualified as T
 import Data.Word (Word64)
 import MCP.Protocol
 import MCP.Types
+import Network.HTTP.Types (RequestHeaders)
 import System.Entropy (getEntropy)
 
 {- | Result of processing an MCP request.
@@ -154,6 +165,9 @@ type MCPServerT a = ExceptT Text (StateT MCPServerState IO) a
 Each handler is optional, allowing servers to implement only
 the capabilities they need. Handlers run in the MCPServerT monad
 with access to server state and IO.
+
+Start from 'defaultProcessHandlers' and set the handlers you need with a
+record update, so that code keeps compiling when fields are added.
 -}
 data ProcessHandlers
     = ProcessHandlers
@@ -178,6 +192,38 @@ data ProcessHandlers
     -- ^ Subscribe to resource updates
     , unsubscribeHandler :: Maybe (UnsubscribeParams -> MCPServerT (ProcessResult Result))
     -- ^ Unsubscribe from resource updates
+    , fallbackHandler ::
+        Maybe (Text -> Aeson.Value -> MCPServerT (Maybe (ProcessResult Aeson.Value)))
+    {- ^ Catch-all for requests the library has no handler for.  It receives
+    the method name and the request's raw @params@ ('Aeson.Null' when the
+    request has none), and returns @'Just' result@ to answer the request, or
+    'Nothing' to decline.
+
+    It is consulted for
+
+    * methods the library does not know, e.g. the methods of MCP extensions
+      such as @skills\/list@, @resources\/directory\/read@ or @tasks\/get@;
+    * built-in methods whose own handler in this record is 'Nothing', e.g.
+      @resources\/read@ without a 'readResourceHandler'.  It then gets the
+      raw params, before the library parses them.
+
+    It is never consulted for a built-in method whose handler is set, nor
+    for @initialize@, @ping@ and @logging\/setLevel@, which the library
+    always answers itself.  On the stdio transport the initialization gate
+    applies first: before @initialize@ it is not consulted (see
+    'processMethod').
+
+    When it declines, the request is answered as if there were no fallback:
+    @-32601@ (method not found), or, for a built-in method with invalid
+    params, @-32602@.  A 'Left' from 'MCPServerT' (e.g. 'throwError') is
+    answered with @-32603@ like any handler's.  Its result goes through the
+    same post-processing as the built-in results (on the wire the @_meta@
+    objects of a result are flattened by 'recurReplaceMeta'), and it may
+    return 'ProcessClientInput'.  'getCurrentUser' and 'getRequestContext'
+    work as in any handler.
+
+    'defaultProcessHandlers' leaves it 'Nothing'.
+    -}
     }
 
 -- | A ToolHandler, including the name, description, and input schema.
@@ -312,6 +358,7 @@ defaultProcessHandlers =
         Nothing
         Nothing
         Nothing
+        Nothing
 
 {- | Initialize MCP server state with given options and capabilities.
 
@@ -322,7 +369,8 @@ Creates a new server state with:
 * Optional instructions for clients
 * Custom process handlers
 
-Everything else starts empty; in particular 'mcp_origin_validator' is
+Everything else starts empty (no client capabilities, no request context);
+in particular 'mcp_origin_validator' is
 'Nothing' (no @Origin@ restriction).  Set further fields with a record
 update, e.g.
 @(initMCPServerState ...){mcp_origin_validator = Just (== \"https:\/\/app.example.com\")}@.
@@ -351,6 +399,7 @@ initMCPServerState init_state handler_init handler_finalize server_caps impl ins
         , mcp_handler_init = handler_init
         , mcp_handler_finalize = handler_finalize
         , mcp_client_capabilities = Nothing
+        , mcp_request_context = Nothing
         , mcp_log_level = Just Warning
         , mcp_pending_responses = IM.empty
         , mcp_server_capabilities = server_caps
@@ -376,6 +425,182 @@ Returns 'Nothing' under transports that do not perform per-request auth
 -}
 getCurrentUser :: MCPServerT (Maybe MCPHandlerUser)
 getCurrentUser = gets mcp_current_user
+
+{- | The generation of the MCP protocol a request belongs to.
+
+The revisions up to @2025-11-25@ are session based: the client sends
+@initialize@ once, and the protocol version and client capabilities agreed
+there hold for every later request.  From @2026-07-28@ on, the protocol is
+stateless: there is no @initialize@, and every request carries the protocol
+version, the client capabilities and the log level in its @_meta@.
+-}
+data ProtocolEra
+    = -- | A request of a session-based revision (@2025-11-25@ and earlier).
+      LegacyEra
+    | -- | A request of a stateless revision (@2026-07-28@ and later).
+      ModernEra
+    deriving (Show, Eq, Ord, Enum, Bounded)
+
+{- | Facts about the request currently being processed, for handlers to read
+with 'getRequestContext'.
+
+A field is 'Nothing' when the transport does not know the fact for this
+request.  What the transports fill in:
+
+* __HTTP__ (both transports in "MCP.Server.HTTP"): 'request_http_headers'
+  always; 'request_protocol_version' from the @MCP-Protocol-Version@ request
+  header when present (as sent, not validated).  The client capabilities
+  are not known: HTTP has no sessions to remember the ones a client sent
+  with @initialize@.
+* __stdio__ ('MCP.Server.Stdio.serveStdio'): once the client has sent
+  @initialize@, the protocol version the server answered it with, and the
+  client capabilities it carried (typed and raw).  No HTTP headers.
+
+In this version every request belongs to the 'LegacyEra'.  For a
+'ModernEra' request the protocol version, client capabilities and log level
+will come from the request's own @_meta@.
+-}
+data RequestContext = RequestContext
+    { request_era :: ProtocolEra
+    -- ^ The protocol generation the request belongs to
+    , request_protocol_version :: Maybe Text
+    -- ^ The protocol version in effect for the request, if known
+    , request_client_capabilities :: Maybe ClientCapabilities
+    {- ^ The client's capabilities, if known and decodable.  In the
+    'LegacyEra' both capability fields come from @initialize@, which is
+    rejected when its capabilities do not decode, so they are either both
+    set or both 'Nothing'.  For requests whose capabilities arrive with the
+    request itself ('ModernEra', in @_meta@), this is 'Nothing' when they do
+    not decode as t'ClientCapabilities' while
+    'request_client_capabilities_raw' still holds them.
+    -}
+    , request_client_capabilities_raw :: Maybe Aeson.Value
+    {- ^ The client's capabilities exactly as the client sent them, if known.
+    Use it for members t'ClientCapabilities' does not model, e.g.
+    @elicitation.url@ or @sampling.tools@.
+    -}
+    , request_log_level :: Maybe LoggingLevel
+    {- ^ The log level the request asks for, if any.  Always 'Nothing' in the
+    'LegacyEra', where the client sets the level for the whole session with
+    @logging\/setLevel@, which is kept in 'mcp_log_level'.
+    -}
+    , request_http_headers :: Maybe RequestHeaders
+    {- ^ All headers of the HTTP request, unfiltered; 'Nothing' on the stdio
+    transport.  The list contains credentials, e.g. the @Authorization@
+    header with the bearer token on the authenticated transport, and
+    cookies.  Do not log it as it is: the t'Show' instance of
+    t'RequestContext' redacts credential-bearing headers (see
+    'redactCredentialHeaders'), the list itself does not.  That redaction
+    is best-effort, by header name; an application that receives
+    credentials under other header names must not rely on it.
+    -}
+    }
+    deriving (Eq)
+
+{- | Like a derived instance, except that the values of credential-bearing
+headers in 'request_http_headers' are replaced by @\"<redacted>\"@ (see
+'redactCredentialHeaders'), so that logging @show ctx@ does not leak tokens.
+-}
+instance Show RequestContext where
+    showsPrec d ctx =
+        showParen (d >= 11) $
+            showString "RequestContext {request_era = "
+                . showsPrec 0 (request_era ctx)
+                . showString ", request_protocol_version = "
+                . showsPrec 0 (request_protocol_version ctx)
+                . showString ", request_client_capabilities = "
+                . showsPrec 0 (request_client_capabilities ctx)
+                . showString ", request_client_capabilities_raw = "
+                . showsPrec 0 (request_client_capabilities_raw ctx)
+                . showString ", request_log_level = "
+                . showsPrec 0 (request_log_level ctx)
+                . showString ", request_http_headers = "
+                . showsPrec 0 (redactCredentialHeaders <$> request_http_headers ctx)
+                . showString "}"
+
+{- | Replace the value of every credential-bearing header by
+@\"<redacted>\"@, keeping the header names and order.  A header counts as
+credential-bearing when its name, compared case-insensitively, contains
+@auth@, @token@, @secret@, @session@, @cookie@, @password@, @credential@,
+@apikey@ or @api-key@, or ends in @-key@.  This covers e.g.
+@Authorization@, @Proxy-Authorization@, @X-Forwarded-Authorization@,
+@Cookie@, @X-Session-Id@ and @X-Client-Key@, and redacts some harmless
+headers too.
+
+The redaction is best-effort, by header name only: an application that
+receives credentials under other header names must not rely on it, and
+must filter those headers itself before logging them.
+
+Use it before logging headers, e.g. those in 'request_http_headers'.
+-}
+redactCredentialHeaders :: RequestHeaders -> RequestHeaders
+redactCredentialHeaders = map redact
+  where
+    redact (name, value)
+        | isCredential (CI.foldedCase name) = (name, "<redacted>")
+        | otherwise = (name, value)
+    isCredential n =
+        any (`BS.isInfixOf` n) credentialWords || "-key" `BS.isSuffixOf` n
+    credentialWords =
+        [ "auth"
+        , "token"
+        , "secret"
+        , "session"
+        , "cookie"
+        , "password"
+        , "credential"
+        , "apikey"
+        , "api-key"
+        ]
+
+{- | A 'LegacyEra' context in which nothing is known.  The transports start
+from it; applications that call 'processMethod' directly (for example in
+tests) can use it with 'withRequestContext', e.g.
+@withRequestContext legacyRequestContext{request_protocol_version = Just \"2025-06-18\"}@.
+-}
+legacyRequestContext :: RequestContext
+legacyRequestContext =
+    RequestContext
+        { request_era = LegacyEra
+        , request_protocol_version = Nothing
+        , request_client_capabilities = Nothing
+        , request_client_capabilities_raw = Nothing
+        , request_log_level = Nothing
+        , request_http_headers = Nothing
+        }
+
+{- | Read the context of the request currently being processed: era,
+protocol version, client capabilities, log level and HTTP headers, see the
+type t'RequestContext'.
+
+Like 'getCurrentUser' it is set by the transports before each handler runs
+(including the continuation of a 'ProcessClientInput') and cleared
+afterwards.  Returns 'Nothing' when no transport set it, e.g. when
+'processMethod' is called directly without 'withRequestContext'.
+-}
+getRequestContext :: MCPServerT (Maybe RequestContext)
+getRequestContext = gets mcp_request_context
+
+{- | Run an action with 'mcp_request_context' set to the given context, and
+restore the previous value afterwards.  The transports call it around every
+handler run, with no context set before, so the context is 'Nothing' again
+after each request.  It is exported for applications that call
+'processMethod' directly, also from inside a handler (with 'lift'), where
+the handler's own context is back in effect once the inner call returns.
+
+A handler failure ('Left' in 'MCPServerT', a JSON-RPC error) is part of the
+action's result, so the previous value is restored then too.  If the action
+throws an exception, the state it changed is lost with it (as with any
+action of the type t'StateT' over t'IO'), so the caller's state, with its own context,
+stays in effect.
+-}
+withRequestContext :: RequestContext -> StateT MCPServerState IO a -> StateT MCPServerState IO a
+withRequestContext ctx action = do
+    previous <- gets mcp_request_context
+    modify $ \st -> st{mcp_request_context = Just ctx}
+    res <- action
+    modify $ \st -> st{mcp_request_context = previous}
+    return res
 
 {- | Type family used to configure the handler state threaded through 'MCPServerT'.
 Users must provide a type instance before using the MCP server, e.g.
@@ -443,7 +668,13 @@ data MCPServerState = MCPServerState
     , mcp_handler_finalize :: Maybe (MCPHandlerState -> IO MCPHandlerState)
     -- ^ Finalize the handler state after each request
     , mcp_client_capabilities :: Maybe ClientCapabilities
-    -- ^ Client's declared capabilities
+    -- ^ Client's declared capabilities, as sent with the last @initialize@.
+    -- Process-wide: on the HTTP transports, which have no sessions, it holds
+    -- whichever client initialized last; use 'getRequestContext' instead.
+    , mcp_request_context :: Maybe RequestContext
+    -- ^ Context of the request currently being processed.  Set per request
+    -- by every transport before each handler runs and cleared afterward.
+    -- Prefer reading this via 'getRequestContext'.
     , mcp_log_level :: Maybe LoggingLevel
     -- ^ Log level
     , mcp_pending_responses :: IntMap (MVar (Either JSONRPCErrorInfo Aeson.Value))
@@ -565,7 +796,8 @@ allowedWithoutParams =
 
 This is the transport-agnostic core of the MCP server, used by both
 the HTTP and stdio transports.  It parses method parameters before
-delegating to the t'ProcessHandlers'.
+delegating to the t'ProcessHandlers'.  A method that has no handler there
+goes to the 'fallbackHandler', if one is set, with its raw params.
 
 The 'Bool' says whether the client sending this request has initialized
 the connection.  When it is 'False', only @\"ping\"@ and @\"initialize\"@
@@ -587,44 +819,96 @@ choose the gate the same way.
 -}
 processMethod :: Bool -> Text -> Aeson.Value -> StateT MCPServerState IO (ProcessResult Aeson.Value)
 processMethod False mthd _ | not $ mthd `Set.member` allowedWithoutInitialization = server_not_initialized
-processMethod _ mthd Aeson.Null | mthd `Set.member` allowedWithoutParams = processMethod True mthd (object [])
-processMethod _ "resources/list" mb_arg = runProcessHandler listResourcesHandler mb_arg
-processMethod _ "resources/read" mb_arg = runProcessHandler readResourceHandler mb_arg
-processMethod _ "resources/subscribe" mb_arg = runProcessHandler subscribeHandler mb_arg
-processMethod _ "resources/unsubscribe" mb_arg = runProcessHandler unsubscribeHandler mb_arg
-processMethod _ "tools/list" mb_arg = runProcessHandler listToolsHandler mb_arg
-processMethod _ "tools/call" mb_arg = runProcessHandler callToolHandler mb_arg
-processMethod _ "prompts/list" mb_arg = runProcessHandler listPromptsHandler mb_arg
-processMethod _ "prompts/get" mb_arg = runProcessHandler getPromptHandler mb_arg
-processMethod _ "resources/templates/list" mb_arg = runProcessHandler listResourceTemplatesHandler mb_arg
-processMethod _ "completion/complete" mb_arg = runProcessHandler completeHandler mb_arg
-processMethod _ "ping" _ = return $ ProcessSuccess (toJSON $ object [])
-processMethod _ "logging/setLevel" p
-    | Aeson.Error e <- fromJSON @SetLevelParams p = invalid_params e
-processMethod _ "logging/setLevel" p
-    | Aeson.Success (SetLevelParams{level = level}) <- fromJSON @SetLevelParams p = do
-        modify $ \s -> s{mcp_log_level = Just level}
-        return $ ProcessSuccess Aeson.Null
-processMethod _ "initialize" p
-    | Aeson.Error e <- fromJSON @InitializeParams p = invalid_params e
-processMethod _ "initialize" p
-    | Aeson.Success (InitializeParams{capabilities = capabilities}) <- fromJSON @InitializeParams p = do
-        MCPServerState{..} <- get
-        modify $ \s ->
-            s
-                { mcp_server_initialized = True
-                , mcp_client_capabilities = Just capabilities
-                }
-        let result =
-                InitializeResult
-                    { protocolVersion = pROTOCOL_VERSION
-                    , capabilities = mcp_server_capabilities
-                    , serverInfo = mcp_implementation
-                    , instructions = mcp_instructions
-                    , _meta = Nothing
+processMethod _ mthd params = do
+    handlers <- gets mcp_process_handlers
+    case fallbackHandler handlers of
+        Just fallback | not (hasOwnHandler handlers mthd) -> do
+            res <- runExceptT (fallback mthd params)
+            case res of
+                Left err -> return $ ProcessServerError err
+                Right (Just result) -> return result
+                Right Nothing -> processKnownMethod mthd params
+        _ -> processKnownMethod mthd params
+
+{- | Whether the library answers a method with a handler of its own: the
+lifecycle methods it always answers, and the built-in methods whose handler
+in t'ProcessHandlers' is set.  Derived from 'builtinMethod', like the
+routing itself.
+-}
+hasOwnHandler :: ProcessHandlers -> Text -> Bool
+hasOwnHandler handlers mthd = maybe False (`builtin_handled` handlers) (builtinMethod mthd)
+
+-- | The library's own routing, after the initialization gate.
+processKnownMethod :: Text -> Aeson.Value -> StateT MCPServerState IO (ProcessResult Aeson.Value)
+processKnownMethod mthd params =
+    case builtinMethod mthd of
+        Nothing -> method_not_found
+        Just builtin -> builtin_run builtin params'
+  where
+    params'
+        | Aeson.Null <- params, mthd `Set.member` allowedWithoutParams = object []
+        | otherwise = params
+
+-- | A method the library routes itself.
+data BuiltinMethod = BuiltinMethod
+    { builtin_handled :: ProcessHandlers -> Bool
+    -- ^ Whether the library has a handler for it with these handlers
+    , builtin_run :: Aeson.Value -> StateT MCPServerState IO (ProcessResult Aeson.Value)
+    -- ^ Answer it, given its params
+    }
+
+{- | The one table of built-in methods: both 'processKnownMethod' and
+'hasOwnHandler' (which decides when the 'fallbackHandler' is consulted)
+read it, so a method added here is routed and shadows the fallback at once.
+-}
+builtinMethod :: Text -> Maybe BuiltinMethod
+builtinMethod = \case
+    "resources/list" -> viaHandler listResourcesHandler
+    "resources/read" -> viaHandler readResourceHandler
+    "resources/subscribe" -> viaHandler subscribeHandler
+    "resources/unsubscribe" -> viaHandler unsubscribeHandler
+    "tools/list" -> viaHandler listToolsHandler
+    "tools/call" -> viaHandler callToolHandler
+    "prompts/list" -> viaHandler listPromptsHandler
+    "prompts/get" -> viaHandler getPromptHandler
+    "resources/templates/list" -> viaHandler listResourceTemplatesHandler
+    "completion/complete" -> viaHandler completeHandler
+    "ping" -> always $ \_ -> return $ ProcessSuccess (toJSON $ object [])
+    "logging/setLevel" -> always setLogLevel
+    "initialize" -> always initialize
+    _ -> Nothing
+  where
+    viaHandler ::
+        (Aeson.FromJSON a, Aeson.ToJSON b) =>
+        (ProcessHandlers -> Maybe (a -> MCPServerT (ProcessResult b))) ->
+        Maybe BuiltinMethod
+    viaHandler handler = Just $ BuiltinMethod (isJust . handler) (runProcessHandler handler)
+    always = Just . BuiltinMethod (const True)
+
+    setLogLevel p = case fromJSON @SetLevelParams p of
+        Aeson.Error e -> invalid_params e
+        Aeson.Success (SetLevelParams{level = level}) -> do
+            modify $ \s -> s{mcp_log_level = Just level}
+            return $ ProcessSuccess Aeson.Null
+
+    initialize p = case fromJSON @InitializeParams p of
+        Aeson.Error e -> invalid_params e
+        Aeson.Success (InitializeParams{capabilities = capabilities}) -> do
+            MCPServerState{..} <- get
+            modify $ \s ->
+                s
+                    { mcp_server_initialized = True
+                    , mcp_client_capabilities = Just capabilities
                     }
-        return $ ProcessSuccess $ toJSON result
-processMethod _ _ _ = method_not_found
+            let result =
+                    InitializeResult
+                        { protocolVersion = pROTOCOL_VERSION
+                        , capabilities = mcp_server_capabilities
+                        , serverInfo = mcp_implementation
+                        , instructions = mcp_instructions
+                        , _meta = Nothing
+                        }
+            return $ ProcessSuccess $ toJSON result
 
 -- | Standard JSON-RPC error responses
 missing_params :: StateT MCPServerState IO (ProcessResult Aeson.Value)

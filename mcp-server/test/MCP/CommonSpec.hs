@@ -68,7 +68,7 @@ toolState =
         initializeTestState
         Nothing
         Nothing
-        (ServerCapabilities Nothing Nothing Nothing Nothing Nothing Nothing)
+        (ServerCapabilities Nothing Nothing Nothing Nothing Nothing Nothing Nothing)
         (Implementation "common-spec" "0.0.0" Nothing)
         Nothing
         (withToolHandlers [echoTool] defaultProcessHandlers)

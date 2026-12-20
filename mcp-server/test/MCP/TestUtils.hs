@@ -177,6 +177,7 @@ createInitializeRequest =
             , sampling = Nothing
             , elicitation = Just MCP.ElicitationCapability
             , experimental = Nothing
+            , extensions = Nothing
             }
 
     client_info :: MCP.Implementation

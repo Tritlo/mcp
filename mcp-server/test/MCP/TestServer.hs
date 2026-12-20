@@ -483,6 +483,7 @@ createTestServerState = do
                 , tools = Just (ToolsCapability{listChanged = Just True})
                 , completions = Just CompletionsCapability
                 , experimental = Nothing
+                , extensions = Nothing
                 }
     newMVar
         MCPServerState
@@ -492,6 +493,7 @@ createTestServerState = do
             , mcp_handler_init = mb_handler_init
             , mcp_handler_finalize = mb_handler_finalize
             , mcp_client_capabilities = Nothing
+            , mcp_request_context = Nothing
             , mcp_log_level = Just Info -- Set to Debug if you want to see json requests
             , mcp_pending_responses = mempty
             , mcp_server_capabilities = server_caps

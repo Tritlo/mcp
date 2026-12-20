@@ -20,7 +20,7 @@ module MCP.StdioIntegration where
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Exception (bracket)
 import Control.Monad (forM_)
-import Data.Aeson (FromJSON, toJSON)
+import Data.Aeson (FromJSON, toJSON, (.=))
 import Data.Aeson qualified as Aeson
 import Data.ByteString.Char8 qualified as BS
 import Data.ByteString.Lazy qualified as BSL
@@ -77,6 +77,7 @@ createStdioServerState =
         , mcp_handler_init = Nothing -- No user in stdio mode
         , mcp_handler_finalize = mb_handler_finalize
         , mcp_client_capabilities = Nothing
+        , mcp_request_context = Nothing
         , mcp_log_level = Nothing
         , mcp_pending_responses = mempty
         , mcp_server_capabilities =
@@ -87,6 +88,7 @@ createStdioServerState =
                 , tools = Just (ToolsCapability{listChanged = Just True})
                 , completions = Just CompletionsCapability
                 , experimental = Nothing
+                , extensions = Nothing
                 }
         , mcp_implementation = Implementation "test-server-stdio" "1.0.0" Nothing
         , mcp_instructions = Nothing
@@ -187,6 +189,31 @@ initializationSpec = describe "Initialization" $ do
 
             -- Send initialized notification (no response expected)
             sendMsg h_write (toJSON createInitializedNotification)
+
+    it "initializes a client whose extensions capability is not an object" $
+        withStdioServer $ \(h_read, h_write) -> do
+            let init_req =
+                    Aeson.object
+                        [ "jsonrpc" .= ("2.0" :: Text)
+                        , "id" .= (1 :: Int)
+                        , "method" .= ("initialize" :: Text)
+                        , "params"
+                            .= Aeson.object
+                                [ "protocolVersion" .= pROTOCOL_VERSION
+                                , "capabilities" .= Aeson.object ["extensions" .= ([] :: [Int])]
+                                , "clientInfo" .= Aeson.object ["name" .= c, "version" .= c]
+                                ]
+                        ]
+                c = "c" :: Text
+            sendMsg h_write init_req
+            (req_id, InitializeResult{}) <- recvTypedResponse h_read
+            req_id `shouldBe` toRequestId (1 :: Int)
+            sendMsg h_write (toJSON createInitializedNotification)
+            -- The client is initialized: a request behind the gate (ping is
+            -- not) is served, not answered with -32002.
+            sendMsg h_write (toJSON $ createListToolsRequest 2)
+            JSONRPCResponse _ list_id _ <- recvResponse h_read
+            list_id `shouldBe` toRequestId (2 :: Int)
 
 pingSpec :: Spec
 pingSpec = describe "Ping" $ do

@@ -17,7 +17,23 @@ to the WAI application through "Network.Wai.Test" directly, which lets one
 test hold a request open (waiting for client input) while another request
 answers it.
 -}
-module MCP.HTTPConformance (httpConformanceSpec) where
+module MCP.HTTPConformance (
+    httpConformanceSpec,
+
+    -- * Helpers shared with other HTTP tests
+    Transport (..),
+    authTransport,
+    simpleTransport,
+    send,
+    postJSON,
+    jsonHeaders,
+    statusOf,
+    sseMessages,
+    sseError,
+    errorCode,
+    errorId,
+    awaitPending,
+) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar
@@ -129,7 +145,7 @@ newState =
             initializeTestState
             mb_handler_init
             mb_handler_finalize
-            (ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing)
+            (ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing Nothing)
             (Implementation "conformance-server" "1.0.0" Nothing)
             Nothing
             conformanceHandlers

@@ -41,6 +41,11 @@ The core implements the Streamable HTTP transport of MCP revision
 * Any method but @POST@: @405@ with @Allow: POST@ (no standalone SSE stream
   is offered on @GET@).
 * An @Origin@ header rejected by 'mcp_origin_validator': @403@, no body.
+
+While a request's handler runs (and the continuation of a
+'ProcessClientInput'), 'getCurrentUser' returns the authenticated user and
+'getRequestContext' the request's t'RequestContext' ('httpRequestContext');
+both are cleared afterwards.
 -}
 module MCP.Server.HTTP.Internal (
     -- * Raw request and response
@@ -51,6 +56,7 @@ module MCP.Server.HTTP.Internal (
 
     -- * Core request handler
     handleMCPHTTPRequest,
+    httpRequestContext,
 
     -- * WAI glue
     mcpHTTPApplication,
@@ -433,9 +439,10 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
             Nothing -> return ()
 
         -- Process the request routing to the appropriate handler.
-        -- Set mcp_current_user while the handler runs, then clear it
-        -- before releasing the shared state. Handlers read this via
-        -- getCurrentUser.
+        -- Set mcp_current_user and mcp_request_context while the handler
+        -- runs, then clear them before releasing the shared state. Handlers
+        -- read them via getCurrentUser and getRequestContext. If the handler
+        -- throws, modifyMVar puts the state from before the request back.
         --
         -- HTTP has no sessions: mcp_server_initialized is shared by every
         -- client of the process, so it says nothing about the client sending
@@ -529,11 +536,28 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                                             Right response -> resultStream req_id response
                 return (rest, release)
 
+    request_context :: RequestContext
+    request_context = httpRequestContext mcp_http_headers
+
     runWithCurrentUser :: StateT MCPServerState IO a -> MCPServerState -> IO (MCPServerState, a)
     runWithCurrentUser action cur_st = do
         let cur_st_with_user = cur_st{mcp_current_user = mb_user}
-        (result, final_st) <- runStateT action cur_st_with_user
+        (result, final_st) <- runStateT (withRequestContext request_context action) cur_st_with_user
         pure (final_st{mcp_current_user = Nothing}, result)
+
+{- | The t'RequestContext' of a request to an HTTP transport, from its
+headers: all of them in 'request_http_headers', and the value of the
+@MCP-Protocol-Version@ header (when present and valid UTF-8, as sent) in
+'request_protocol_version'.  Every request belongs to the 'LegacyEra'; the
+client capabilities are not known, as the HTTP transports have no sessions.
+-}
+httpRequestContext :: RequestHeaders -> RequestContext
+httpRequestContext hdrs =
+    legacyRequestContext
+        { request_protocol_version =
+            lookup "MCP-Protocol-Version" hdrs >>= either (const Nothing) Just . decodeUtf8'
+        , request_http_headers = Just hdrs
+        }
 
 -- ---------------------------------------------------------------------------
 -- Response helpers

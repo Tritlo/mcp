@@ -73,6 +73,7 @@ createSimpleHTTPTestState = do
                 , tools = Just (ToolsCapability{listChanged = Just True})
                 , completions = Just CompletionsCapability
                 , experimental = Nothing
+                , extensions = Nothing
                 }
     newMVar
         MCPServerState
@@ -82,6 +83,7 @@ createSimpleHTTPTestState = do
             , mcp_handler_init = Nothing -- no user type in SimpleHTTP
             , mcp_handler_finalize = mb_handler_finalize
             , mcp_client_capabilities = Nothing
+            , mcp_request_context = Nothing
             , mcp_log_level = Just Info
             , mcp_pending_responses = IM.empty
             , mcp_server_capabilities = server_caps

@@ -72,6 +72,7 @@ mkServerState = do
         , tools        = Just (ToolsCapability { listChanged = Just True })
         , completions  = Nothing
         , experimental = Nothing
+        , extensions   = Nothing
         }
       handlers = withToolHandlers myTools defaultProcessHandlers
   newMVar $ initMCPServerState () Nothing Nothing caps impl Nothing handlers
@@ -228,6 +229,46 @@ localOnly o = or
   ]
 ```
 
+## Per-request context and custom methods
+
+Inside a handler, `getCurrentUser` returns the authenticated user and
+`getRequestContext` the context of the request being served: its protocol
+era, the protocol version in effect, the client capabilities (typed, and the
+raw JSON for members the types do not model), the requested log level and
+the HTTP headers (unfiltered, so they include credentials such as the
+`Authorization` header; `show` of the context redacts them, best-effort by
+header name, so an application that receives credentials under other header
+names must not rely on it). Each is `Nothing` when the transport does not
+know it: the HTTP transports have no sessions, so they report the headers and the
+`MCP-Protocol-Version` header but not the client capabilities; the stdio
+transport reports what the client sent with `initialize`.
+
+```haskell
+myTool _args = do
+  mb_ctx <- getRequestContext
+  let version = mb_ctx >>= request_protocol_version
+  pure $ ProcessSuccess $ toolTextResult [maybe "unknown" id version]
+```
+
+Methods the library does not route itself, such as those of MCP extensions
+(`skills/list`, `tasks/get`, ...), go to the optional `fallbackHandler`. It
+gets the method name and the raw params, and returns `Just` a result or
+`Nothing` to let the library answer as it would without it (normally
+"method not found"):
+
+```haskell
+handlers = (withToolHandlers myTools defaultProcessHandlers)
+  { fallbackHandler = Just $ \method params -> case method of
+      "skills/list" -> pure $ Just $ ProcessSuccess $ object ["skills" .= ([] :: [Value])]
+      _ -> pure Nothing
+  }
+```
+
+It is also consulted for a built-in method whose own handler is not set,
+never for one whose handler is. Advertise what it serves with the
+`extensions` map of `ServerCapabilities`, e.g.
+`extensions = Just (Map.fromList [("io.modelcontextprotocol/skills", object [])])`.
+
 A fully documented example server lives in
 [`mcp-server/example/`](https://github.com/DPella/mcp/tree/main/mcp-server/example).
 
@@ -239,7 +280,10 @@ A fully documented example server lives in
   e.g. `'[JWT]`
 - **Simple HTTP** for local development or behind a reverse proxy (`simpleHttpApp`)
 - **Extensible handler framework**: `ProcessHandlers` record with optional
-  handlers for each MCP method
+  handlers for each MCP method, plus a catch-all (`fallbackHandler`) for
+  methods of MCP extensions
+- **Per-request context**: `getCurrentUser` and `getRequestContext` (protocol
+  version, client capabilities, HTTP headers) inside every handler
 - **Tool helpers**: `ToolHandler`, `toolHandler`, `withToolHandlers`,
   `toolTextResult`, `toolTextError`
 - **Server-to-client requests**: `ProcessClientInput` for sampling,

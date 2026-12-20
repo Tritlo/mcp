@@ -16,6 +16,51 @@
   localhost origins.
 - `clientInputErrorInfo` in `MCP.Server.Common`: the error a request ends
   with when the client answers its server-to-client request with an error.
+- Per-request context for handlers, read with
+  `getRequestContext :: MCPServerT (Maybe RequestContext)` in the style of
+  `getCurrentUser`. A `RequestContext` holds the protocol era of the request
+  (`ProtocolEra`: `LegacyEra` or `ModernEra`), the protocol version in effect,
+  the client capabilities (typed, and the raw JSON), the requested log level
+  and the HTTP request headers; each is `Nothing` when unknown. Every
+  transport sets it before a handler runs, including the continuation of a
+  `ProcessClientInput`, and clears it afterwards, also when the handler
+  fails or throws. In this version every request is `LegacyEra`; the HTTP
+  transports fill in the headers and the `MCP-Protocol-Version` header's
+  value (client capabilities are unknown there: there are no sessions), the
+  stdio transport the version and capabilities of `initialize`. Also new:
+  `redactCredentialHeaders` (the `Show` instance of `RequestContext` uses it,
+  as the headers include credentials such as `Authorization`; the field
+  itself is unfiltered, and the redaction is best-effort by header name),
+  `legacyRequestContext`, `withRequestContext` (for applications that call
+  `processMethod` directly; it restores the previous context on exit, so it
+  nests), `MCP.Server.HTTP.Internal.httpRequestContext` and the
+  `MCPServerState` field `mcp_request_context`. The stdio transport
+  keeps what `initialize` established in its own loop, not in
+  `MCPServerState`.
+- `mcp` depends on `case-insensitive` directly (it already did through
+  `http-types`), for the case-insensitive header names in
+  `redactCredentialHeaders`.
+- Catch-all method handler: the new field `fallbackHandler :: Maybe (Text ->
+  Value -> MCPServerT (Maybe (ProcessResult Value)))` of `ProcessHandlers`.
+  It receives the method name and raw params of every request the library
+  has no handler for (methods it does not know, such as those of MCP
+  extensions like `skills/list` or `tasks/get`, and built-in methods whose
+  own handler is `Nothing`) and answers it with `Just` a result, or declines
+  with `Nothing`, in which case the request is answered as before: `-32601`
+  (method not found), or, for a built-in method whose handler is unset and
+  whose params are malformed, `-32602` (invalid params). It never shadows a
+  built-in method whose handler is set, nor `initialize`, `ping` and
+  `logging/setLevel`; on stdio the initialization gate applies to it. It
+  runs in `MCPServerT` with `getCurrentUser` and `getRequestContext`
+  available, on both HTTP
+  transports and stdio, and its results are post-processed like the
+  built-in ones. `defaultProcessHandlers` leaves it `Nothing`, so nothing
+  changes until an application sets it.
+- `ServerCapabilities` and `ClientCapabilities` (from `mcp-types`) have an
+  `extensions` map for MCP extensions (revision `2026-07-28`), omitted from
+  the JSON when `Nothing`; an `extensions` member that is not an object
+  decodes as `Nothing`, so such a client still initializes. See the
+  `mcp-types` changelog.
 - `newServerRequestId :: IntMap a -> IO Int` in `MCP.Server.Common`: draws
   the id of a server-to-client request (see Fixed).
 
@@ -103,6 +148,28 @@
   is removed; it held the counter the ids of server-to-client requests came
   from, and has no use now that they are random (see Fixed). `mcp` now
   depends on `entropy`.
+- **Breaking, at run time only**: four records gained fields in this
+  release: `ProcessHandlers` (`fallbackHandler`), `MCPServerState`
+  (`mcp_origin_validator`, `mcp_request_context`) and `ServerCapabilities`
+  (`extensions`, from `mcp-types`). Code that builds one of them with record
+  syntax and leaves the new field out still compiles (GHC only warns, with
+  `-Wmissing-fields`); the field is then an error that is thrown when it is
+  read:
+  - `fallbackHandler`: `processMethod` reads it before it routes anything, so
+    **every** request fails, `initialize` and `ping` included (on stdio,
+    every request that passes the initialization gate).
+  - `mcp_origin_validator`: both HTTP transports read it first, so every
+    HTTP request fails; stdio does not read it.
+  - `extensions` of `ServerCapabilities`: read when the `initialize` result
+    is encoded, so every `initialize` fails, and a stdio client can never
+    initialize; other requests are unaffected.
+  - `mcp_request_context`: the transports set it before each handler and
+    put the previous value back afterwards without reading it, so nothing
+    fails unless the application reads the field outside a request.
+
+  Build these values from `defaultProcessHandlers` (or `withToolHandlers`)
+  and `initMCPServerState` with record updates, which give every new field
+  its default, and treat `-Wmissing-fields` as an error.
 
 ### Fixed
 - **Security**: server-to-client requests (`ProcessClientInput`) were
@@ -182,6 +249,28 @@
   cope with uninitialised state (stdio still enforces the gate).
 - Code that reads `mcp_pending_responses` or fills its `MVar`s must use
   `Right result` for a result and `Left errorInfo` for a client error.
+- `ServerCapabilities` has a new field, `extensions`. Code that builds it
+  with record syntax adds `extensions = Nothing` (the JSON sent to clients is
+  then unchanged); without it, it compiles with a `-Wmissing-fields`
+  warning and every `initialize` fails at run time. Positional construction
+  takes one more argument.
+- `ProcessHandlers` has a new field, `fallbackHandler`. Code that starts from
+  `defaultProcessHandlers` (or `withToolHandlers`) and sets fields with record
+  updates keeps compiling and working; code that applies the
+  `ProcessHandlers` constructor positionally passes one more argument
+  (`Nothing`). Code that builds `ProcessHandlers { ... }` in record syntax
+  with only the ten earlier fields still compiles, with nothing but a
+  `-Wmissing-fields` warning, and then fails on **every** request, because
+  `processMethod` reads `fallbackHandler` before routing anything: add
+  `fallbackHandler = Nothing`, or better, build the record as
+  `defaultProcessHandlers { ... }` so that fields added later get their
+  defaults too.
+- `MCPServerState` has a new field, `mcp_request_context`.
+  `initMCPServerState` keeps its arguments and sets it to `Nothing`; record
+  updates keep compiling. Code that builds `MCPServerState` with record
+  syntax adds `mcp_request_context = Nothing` (and `mcp_origin_validator`,
+  whose absence makes every HTTP request fail at run time); building from
+  `initMCPServerState` avoids both.
 - Code that builds `MCPServerState` with record syntax must drop
   `mcp_pending_responses_next = ...`, and code that applies the constructor
   positionally must pass one argument fewer; `initMCPServerState` is

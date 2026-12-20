@@ -4,6 +4,7 @@
 module Main (main) where
 
 import Data.Aeson hiding (Error, Result)
+import Data.Aeson qualified as A
 import Data.Aeson.KeyMap qualified as KM
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
@@ -213,14 +214,16 @@ main = hspec $ do
 
         describe "Capabilities" $ do
             it "round-trips ClientCapabilities" $ do
-                let cc = ClientCapabilities (Just (RootsCapability (Just True))) (Just SamplingCapability) Nothing Nothing
+                let cc = ClientCapabilities (Just (RootsCapability (Just True))) (Just SamplingCapability) Nothing Nothing Nothing
                 decode (encode cc) `shouldBe` Just cc
             it "round-trips ServerCapabilities" $ do
-                let sc = ServerCapabilities (Just LoggingCapability) (Just (PromptsCapability (Just True))) Nothing (Just (ToolsCapability Nothing)) (Just CompletionsCapability) Nothing
+                let sc = ServerCapabilities (Just LoggingCapability) (Just (PromptsCapability (Just True))) Nothing (Just (ToolsCapability Nothing)) (Just CompletionsCapability) Nothing Nothing
                 decode (encode sc) `shouldBe` Just sc
             it "empty capabilities round-trip" $ do
-                let cc = ClientCapabilities Nothing Nothing Nothing Nothing
+                let cc = ClientCapabilities Nothing Nothing Nothing Nothing Nothing
                 decode (encode cc) `shouldBe` Just cc
+
+        capabilityRevisionsSpec
 
         describe "Implementation" $ do
             it "round-trips" $ do
@@ -255,11 +258,11 @@ main = hspec $ do
 
         describe "InitializeRequest" $ do
             it "round-trips" $ do
-                let initParams = InitializeParams "2025-06-18" (ClientCapabilities Nothing Nothing Nothing Nothing) (Implementation "client" "1.0" Nothing)
+                let initParams = InitializeParams "2025-06-18" (ClientCapabilities Nothing Nothing Nothing Nothing Nothing) (Implementation "client" "1.0" Nothing)
                     initReq = InitializeRequest (RequestId (Number 1)) initParams
                 decode (encode initReq) `shouldBe` Just initReq
             it "serialises with method \"initialize\"" $ do
-                let initParams = InitializeParams "2025-06-18" (ClientCapabilities Nothing Nothing Nothing Nothing) (Implementation "c" "1" Nothing)
+                let initParams = InitializeParams "2025-06-18" (ClientCapabilities Nothing Nothing Nothing Nothing Nothing) (Implementation "c" "1" Nothing)
                     initReq = InitializeRequest (RequestId (Number 1)) initParams
                     obj = asObject (toJSON initReq)
                 KM.lookup "method" obj `shouldBe` Just (String "initialize")
@@ -321,7 +324,7 @@ main = hspec $ do
 
         describe "Response types" $ do
             it "InitializeResult round-trips" $ do
-                let sc = ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing
+                let sc = ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing Nothing
                     res = InitializeResult "2025-06-18" sc (Implementation "srv" "1.0" Nothing) (Just "Use tools") Nothing
                 decode (encode res) `shouldBe` Just res
 
@@ -385,7 +388,7 @@ main = hspec $ do
 
         describe "ClientRequest (union)" $ do
             it "parses an initialize request" $ do
-                let initParams = InitializeParams "2025-06-18" (ClientCapabilities Nothing Nothing Nothing Nothing) (Implementation "c" "1" Nothing)
+                let initParams = InitializeParams "2025-06-18" (ClientCapabilities Nothing Nothing Nothing Nothing Nothing) (Implementation "c" "1" Nothing)
                     initReq = InitializeReq (InitializeRequest (RequestId (Number 1)) initParams)
                 case decode (encode initReq) :: Maybe ClientRequest of
                     Just (InitializeReq _) -> pure ()
@@ -492,3 +495,262 @@ main = hspec $ do
                     t = Tool "echo" Nothing Nothing sch Nothing Nothing Nothing
                     obj = asObject (toJSON t)
                 KM.member "name" obj `shouldBe` True
+
+{- | Capability objects as clients and servers of the three protocol revisions
+send them.  The client objects follow the @ClientCapabilities@ interface of
+each revision's schema; the last one is what Claude Code sends on a
+@2026-07-28@ connection.
+-}
+capabilityRevisionsSpec :: Spec
+capabilityRevisionsSpec = do
+    describe "ClientCapabilities from every revision" $ do
+        it "decodes a 2025-06-18 object" $
+            fromJSON clientCaps20250618
+                `shouldBe` A.Success
+                    ( ClientCapabilities
+                        (Just (RootsCapability (Just True)))
+                        (Just SamplingCapability)
+                        (Just ElicitationCapability)
+                        (Just (ExperimentalCapability (Map.singleton "custom" (object []))))
+                        Nothing
+                    )
+
+        it "decodes a 2025-11-25 object (rich sampling and elicitation, tasks)" $
+            fromJSON clientCaps20251125
+                `shouldBe` A.Success
+                    ( ClientCapabilities
+                        (Just (RootsCapability (Just True)))
+                        (Just SamplingCapability)
+                        (Just ElicitationCapability)
+                        Nothing
+                        Nothing
+                    )
+
+        it "decodes a 2026-07-28 object (empty roots, extensions)" $
+            fromJSON clientCaps20260728
+                `shouldBe` A.Success
+                    ( ClientCapabilities
+                        (Just (RootsCapability Nothing))
+                        (Just SamplingCapability)
+                        (Just ElicitationCapability)
+                        Nothing
+                        ( Just $
+                            Map.fromList
+                                [ ("io.modelcontextprotocol/tasks", object [])
+                                ,
+                                    ( "io.modelcontextprotocol/ui"
+                                    , object ["mimeTypes" .= ["text/html;profile=mcp-app" :: String]]
+                                    )
+                                ]
+                        )
+                    )
+
+        it "decodes the capabilities Claude Code sends on 2026-07-28" $
+            fromJSON claudeCodeCaps
+                `shouldBe` A.Success
+                    ( ClientCapabilities
+                        Nothing
+                        Nothing
+                        (Just ElicitationCapability)
+                        Nothing
+                        (Just (Map.singleton "io.modelcontextprotocol/tasks" (object [])))
+                    )
+
+        it "ignores members it does not know" $
+            fromJSON
+                ( object
+                    [ "futureCapability" .= object ["x" .= [1, 2 :: Int]]
+                    , "roots" .= object ["listChanged" .= False, "future" .= (1 :: Int)]
+                    ]
+                )
+                `shouldBe` A.Success (ClientCapabilities (Just (RootsCapability (Just False))) Nothing Nothing Nothing Nothing)
+
+        it "decodes inside initialize params of each revision" $
+            mapM_
+                ( \(rev, caps) -> do
+                    let init_params =
+                            object
+                                [ "protocolVersion" .= (rev :: String)
+                                , "capabilities" .= caps
+                                , "clientInfo"
+                                    .= object
+                                        [ "name" .= ("c" :: String)
+                                        , "version" .= ("1" :: String)
+                                        , "websiteUrl" .= ("https://example.com" :: String)
+                                        ]
+                                ]
+                    case fromJSON init_params :: A.Result InitializeParams of
+                        A.Success _ -> pure ()
+                        A.Error err -> expectationFailure (rev <> ": " <> err)
+                )
+                [ ("2025-06-18", clientCaps20250618)
+                , ("2025-11-25", clientCaps20251125)
+                , ("2026-07-28", clientCaps20260728)
+                , ("2026-07-28", claudeCodeCaps)
+                ]
+
+        it "decodes an extensions member that is not an object as absent" $
+            mapM_
+                ( \bad ->
+                    fromJSON (object ["roots" .= object [], "extensions" .= bad])
+                        `shouldBe` A.Success
+                            ( ClientCapabilities
+                                (Just (RootsCapability Nothing))
+                                Nothing
+                                Nothing
+                                Nothing
+                                Nothing
+                            )
+                )
+                nonObjectValues
+
+        it "decodes initialize params whose extensions member is not an object" $
+            mapM_
+                ( \bad -> do
+                    let init_params =
+                            object
+                                [ "protocolVersion" .= ("2026-07-28" :: String)
+                                , "capabilities"
+                                    .= object ["elicitation" .= object [], "extensions" .= bad]
+                                , "clientInfo" .= implementationJSON
+                                ]
+                        elicit = Just ElicitationCapability
+                        expected = ClientCapabilities Nothing Nothing elicit Nothing Nothing
+                    case fromJSON init_params :: A.Result InitializeParams of
+                        A.Success (InitializeParams _ caps _) -> caps `shouldBe` expected
+                        A.Error err -> expectationFailure (show bad <> ": " <> err)
+                )
+                nonObjectValues
+
+        it "encodes values the library builds exactly as before" $ do
+            let cc = ClientCapabilities (Just (RootsCapability (Just True))) Nothing (Just ElicitationCapability) Nothing Nothing
+            encode cc `shouldBe` "{\"roots\":{\"listChanged\":true},\"elicitation\":{}}"
+
+        it "round-trips extensions" $ do
+            let cc =
+                    ClientCapabilities Nothing Nothing Nothing Nothing $
+                        Just (Map.singleton "io.modelcontextprotocol/tasks" (object []))
+            encode cc `shouldBe` "{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}"
+            decode (encode cc) `shouldBe` Just cc
+
+    describe "ServerCapabilities extensions" $ do
+        it "omits extensions when Nothing" $ do
+            let sc = ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing Nothing
+            encode sc `shouldBe` "{\"tools\":{}}"
+
+        it "encodes extensions as a map keyed by extension identifier" $ do
+            let sc =
+                    ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing $
+                        Just $
+                            Map.fromList
+                                [ ("io.modelcontextprotocol/skills", object ["directoryRead" .= True])
+                                , ("io.modelcontextprotocol/tasks", object [])
+                                ]
+            KM.lookup "extensions" (asObject (toJSON sc))
+                `shouldBe` Just
+                    ( object
+                        [ "io.modelcontextprotocol/skills" .= object ["directoryRead" .= True]
+                        , "io.modelcontextprotocol/tasks" .= object []
+                        ]
+                    )
+            decode (encode sc) `shouldBe` Just sc
+
+        it "decodes a 2026-07-28 server object" $
+            fromJSON
+                ( object
+                    [ "tools" .= object ["listChanged" .= True]
+                    , "extensions" .= object ["io.modelcontextprotocol/tasks" .= object []]
+                    ]
+                )
+                `shouldBe` A.Success
+                    ( ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability (Just True))) Nothing Nothing $
+                        Just (Map.singleton "io.modelcontextprotocol/tasks" (object []))
+                    )
+
+        it "decodes an extensions member that is not an object as absent" $
+            mapM_
+                ( \bad -> do
+                    let caps = object ["tools" .= object [], "extensions" .= bad]
+                        tools_only = Just (ToolsCapability Nothing)
+                        expected =
+                            ServerCapabilities Nothing Nothing Nothing tools_only Nothing Nothing $
+                                Nothing
+                    fromJSON caps `shouldBe` A.Success expected
+                    let init_result =
+                            object
+                                [ "protocolVersion" .= ("2026-07-28" :: String)
+                                , "capabilities" .= caps
+                                , "serverInfo" .= implementationJSON
+                                ]
+                    case fromJSON init_result :: A.Result InitializeResult of
+                        A.Success (InitializeResult _ decoded _ _ _) -> decoded `shouldBe` expected
+                        A.Error err -> expectationFailure (show bad <> ": " <> err)
+                )
+                nonObjectValues
+
+-- | A minimal @Implementation@ object.
+implementationJSON :: Value
+implementationJSON = object ["name" .= ("c" :: String), "version" .= ("1" :: String)]
+
+-- | Values of every JSON type but object.
+nonObjectValues :: [Value]
+nonObjectValues =
+    [ toJSON ([] :: [Value])
+    , toJSON [object []]
+    , Bool True
+    , Bool False
+    , String "io.modelcontextprotocol/tasks"
+    , Number 1
+    , Null
+    ]
+
+-- | Client capabilities of a @2025-06-18@ client.
+clientCaps20250618 :: Value
+clientCaps20250618 =
+    object
+        [ "roots" .= object ["listChanged" .= True]
+        , "sampling" .= object []
+        , "elicitation" .= object []
+        , "experimental" .= object ["custom" .= object []]
+        ]
+
+-- | Client capabilities of a @2025-11-25@ client: rich sampling and elicitation, tasks.
+clientCaps20251125 :: Value
+clientCaps20251125 =
+    object
+        [ "roots" .= object ["listChanged" .= True]
+        , "sampling" .= object ["context" .= object [], "tools" .= object []]
+        , "elicitation" .= object ["form" .= object [], "url" .= object []]
+        , "tasks"
+            .= object
+                [ "list" .= object []
+                , "cancel" .= object []
+                , "requests"
+                    .= object
+                        [ "sampling" .= object ["createMessage" .= object []]
+                        , "elicitation" .= object ["create" .= object []]
+                        ]
+                ]
+        ]
+
+-- | Client capabilities of a @2026-07-28@ client: empty roots, extensions.
+clientCaps20260728 :: Value
+clientCaps20260728 =
+    object
+        [ "roots" .= object []
+        , "sampling" .= object ["tools" .= object []]
+        , "elicitation" .= object ["form" .= object [], "url" .= object []]
+        , "extensions"
+            .= object
+                [ "io.modelcontextprotocol/tasks" .= object []
+                , "io.modelcontextprotocol/ui" .= object ["mimeTypes" .= ["text/html;profile=mcp-app" :: String]]
+                ]
+        ]
+
+-- | What Claude Code declares on a @2026-07-28@ connection.
+claudeCodeCaps :: Value
+claudeCodeCaps =
+    object
+        [ "elicitation" .= object ["form" .= object [], "url" .= object []]
+        , "extensions" .= object ["io.modelcontextprotocol/tasks" .= object []]
+        ]

@@ -23,6 +23,7 @@ import Control.Monad.Except
 import Control.Monad.State.Lazy
 import Data.Aeson (encode)
 import Data.Aeson qualified as Aeson
+import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Char8 qualified as BS
 import Data.ByteString.Lazy.Char8 qualified as BSL
 import Data.IORef
@@ -46,6 +47,11 @@ One process serves one client, so the lifecycle is enforced: until the
 client has sent @initialize@, every request but @ping@ and @initialize@ is
 answered with @-32002@ (see 'processMethod').
 
+Handlers can read the request context with 'getRequestContext': after
+@initialize@ it holds the protocol version the server answered with and the
+client capabilities the client sent (typed and raw); it has no HTTP headers.
+'getCurrentUser' is not touched by this transport.
+
 __Note:__ When a handler returns 'ProcessClientInput', the server writes a
 request to the client and blocks on the input handle until a response
 arrives.  There is no timeout — if the client never responds, the server
@@ -63,10 +69,14 @@ serveStdio h_in h_out initial_state = do
     hSetBuffering h_in LineBuffering
     hSetBuffering h_out LineBuffering
     state_ref <- newIORef initial_state
-    loop state_ref
+    -- What this client's initialize established, for the request context.
+    -- Kept here rather than in MCPServerState: it is specific to this
+    -- transport's one-client-per-process session.
+    session_ref <- newIORef legacyRequestContext
+    loop session_ref state_ref
   where
-    loop :: IORef MCPServerState -> IO ()
-    loop state_ref = do
+    loop :: IORef RequestContext -> IORef MCPServerState -> IO ()
+    loop session_ref state_ref = do
         eof <- hIsEOF h_in
         if eof
             then return ()
@@ -79,13 +89,13 @@ serveStdio h_in h_out initial_state = do
                             ErrorMessage $
                                 JSONRPCError rPC_VERSION (RequestId Aeson.Null) $
                                     JSONRPCErrorInfo pARSE_ERROR (T.pack err) Nothing
-                        loop state_ref
+                        loop session_ref state_ref
                     Right msg -> do
-                        processStdioMessage state_ref msg
-                        loop state_ref
+                        processStdioMessage session_ref state_ref msg
+                        loop session_ref state_ref
 
-    processStdioMessage :: IORef MCPServerState -> JSONRPCMessage -> IO ()
-    processStdioMessage state_ref = \case
+    processStdioMessage :: IORef RequestContext -> IORef MCPServerState -> JSONRPCMessage -> IO ()
+    processStdioMessage session_ref state_ref = \case
         NotificationMessage _ ->
             -- Notifications don't produce a response
             return ()
@@ -114,13 +124,25 @@ serveStdio h_in h_out initial_state = do
                         else do
                             cur_st <- readIORef state_ref
                             let initialized = mcp_server_initialized cur_st
+                            ctx <- readIORef session_ref
 
-                            -- Process the request
-                            (res, new_st) <- runStateT (processMethod initialized method params) cur_st
+                            -- Process the request with its context set
+                            -- (cleared again by withRequestContext)
+                            (res, new_st) <-
+                                flip runStateT cur_st $
+                                    withRequestContext ctx $
+                                        processMethod initialized method params
                             writeIORef state_ref new_st
 
+                            -- A successful initialize sets the context of
+                            -- every later request.
+                            case (method, res) of
+                                ("initialize", ProcessSuccess init_result) ->
+                                    writeIORef session_ref (initializedContext params init_result)
+                                _ -> return ()
+
                             -- Handle ProcessClientInput by synchronous read/write
-                            resolved <- resolveClientInput state_ref res
+                            resolved <- resolveClientInput ctx state_ref res
 
                             -- Convert result to response message
                             case resolved of
@@ -164,12 +186,14 @@ serveStdio h_in h_out initial_state = do
     -- reading the response synchronously from stdin.
     --
     -- A client error answer ends the request with 'clientInputErrorInfo'
-    -- (@Left@), as on the HTTP transports.
+    -- (@Left@), as on the HTTP transports.  Every continuation runs with the
+    -- original request's context.
     resolveClientInput ::
+        RequestContext ->
         IORef MCPServerState ->
         ProcessResult Aeson.Value ->
         IO (Either JSONRPCErrorInfo (ProcessResult Aeson.Value))
-    resolveClientInput state_ref = \case
+    resolveClientInput ctx state_ref = \case
         ProcessClientInput ci_mthd ci_params ci_cont -> do
             -- Draw a request ID (see 'newServerRequestId')
             r_id <- newServerRequestId . mcp_pending_responses =<< readIORef state_ref
@@ -185,11 +209,12 @@ serveStdio h_in h_out initial_state = do
                 Right (ResponseMessage (JSONRPCResponse _ _ result)) -> do
                     -- Run the continuation with the client's response
                     cur_st <- readIORef state_ref
-                    (cont_result, new_st) <- runStateT (runExceptT $ ci_cont result) cur_st
+                    (cont_result, new_st) <-
+                        runStateT (withRequestContext ctx (runExceptT $ ci_cont result)) cur_st
                     writeIORef state_ref new_st
                     case cont_result of
                         Left err -> return $ Right $ ProcessServerError err
-                        Right next_res -> resolveClientInput state_ref next_res
+                        Right next_res -> resolveClientInput ctx state_ref next_res
                 Right (ErrorMessage (JSONRPCError _ _ err_info)) ->
                     return $ Left $ clientInputErrorInfo ci_mthd err_info
                 _ ->
@@ -201,3 +226,30 @@ serveStdio h_in h_out initial_state = do
         BSL.hPut h_out (encode msg)
         BSL.hPut h_out "\n"
         hFlush h_out
+
+{- | The context of the requests that follow a successful @initialize@ on
+the stdio transport: one process serves one client, so the protocol version
+the server answered with and the client capabilities the client sent (typed
+and raw) hold for every later request.  Before @initialize@ (and for the
+@initialize@ request itself) they are not known.
+-}
+initializedContext ::
+    -- | The params of the @initialize@ request
+    Aeson.Value ->
+    -- | Its result
+    Aeson.Value ->
+    RequestContext
+initializedContext params result =
+    legacyRequestContext
+        { request_protocol_version = member "protocolVersion" result >>= parseMaybe
+        , request_client_capabilities = raw_caps >>= parseMaybe
+        , request_client_capabilities_raw = raw_caps
+        }
+  where
+    raw_caps = member "capabilities" params
+    member k (Aeson.Object o) = KM.lookup k o
+    member _ _ = Nothing
+    parseMaybe :: (Aeson.FromJSON a) => Aeson.Value -> Maybe a
+    parseMaybe v = case Aeson.fromJSON v of
+        Aeson.Success a -> Just a
+        Aeson.Error _ -> Nothing

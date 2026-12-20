@@ -51,6 +51,12 @@ build-depends:
 | `roots/list` | List client root directories |
 | `elicitation/create` | Request user input via forms |
 
+`ServerCapabilities` and `ClientCapabilities` carry an optional `extensions`
+map (MCP revision `2026-07-28`) keyed by extension identifier, e.g.
+`"io.modelcontextprotocol/tasks"`. `ClientCapabilities` decodes the
+capabilities of clients of revisions `2025-06-18`, `2025-11-25` and
+`2026-07-28`; members it does not model are ignored.
+
 ## License
 
 MPL-2.0
